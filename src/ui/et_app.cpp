@@ -217,20 +217,19 @@ int App::runMessageLoop() {
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) {
         if (msg.message == WM_APP_REOPEN) { expand(); continue; }
-        if (msg.hwnd == panel && (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN)) {
-            // 全局快捷键
-            bool ctrl = GetKeyState(VK_CONTROL) & 0x8000;
-            bool shift = GetKeyState(VK_SHIFT) & 0x8000;
+        // 快捷键统一处理: 焦点可能在面板本身或列表框子窗口
+        if ((msg.hwnd == panel || msg.hwnd == listBox) &&
+            (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN)) {
+            bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
             if (msg.wParam == 'N' && ctrl && shift) { newList(); continue; }
             if (msg.wParam == 'N' && ctrl) { newTask(std::nullopt); continue; }
+            if (msg.wParam == VK_F2) { renameActiveList(); continue; }
             if (msg.wParam == VK_ESCAPE && !collapsed) { collapse(); continue; }
-        }
-        if (msg.hwnd == listBox) {
-            // 列表键盘操作
-            if (msg.message == WM_KEYDOWN) {
-                if (msg.wParam == VK_SPACE) { toggleRowAt((int)SendMessageW(listBox, LB_GETCURSEL, 0, 0)); continue; }
-                if (msg.wParam == VK_RETURN) { editTaskAt((int)SendMessageW(listBox, LB_GETCURSEL, 0, 0)); continue; }
-                if (msg.wParam == 'N' && (GetKeyState(VK_CONTROL) & 0x8000)) { newTask(std::nullopt); continue; }
+            if (msg.hwnd == listBox && msg.message == WM_KEYDOWN) {
+                int cur = (int)SendMessageW(listBox, LB_GETCURSEL, 0, 0);
+                if (msg.wParam == VK_SPACE && cur >= 0) { toggleRowAt(cur); continue; }
+                if (msg.wParam == VK_RETURN && cur >= 0) { editTaskAt(cur); continue; }
             }
         }
         if (!IsDialogMessageW(panel, &msg)) {
@@ -262,6 +261,9 @@ std::vector<const TaskRow*> App::allTaskPtrs() const {
 void App::rebuildRows() {
     int topIdx = (int)SendMessageW(listBox, LB_GETTOPINDEX, 0, 0);
     rows.clear();
+#ifdef ET_DEBUG
+    std::vector<int> dbgIdx; dbgIdx.resize(64, -999);
+#endif
     const ListRow* list = activeList();
     if (list) {
         auto all = allTaskPtrs();
@@ -276,17 +278,37 @@ void App::rebuildRows() {
         }
     }
     SendMessageW(listBox, LB_RESETCONTENT, 0, 0);
+#ifdef ET_DEBUG
+    dbgIdx.resize(rows.size(), -999);
+#endif
     for (size_t i = 0; i < rows.size(); i++) {
-        int idx = (int)SendMessageW(listBox, LB_ADDSTRING, 0, (LPARAM)L"");
+        int idx = (int)SendMessageW(listBox, LB_INSERTSTRING, (WPARAM)-1, (LPARAM)L"");
         SendMessageW(listBox, LB_SETITEMDATA, idx, (LPARAM)i);
-        // 显式行高, 避免 OWNERDRAWVARIABLE 的 WM_MEASUREITEM 时序问题
         SendMessageW(listBox, LB_SETITEMHEIGHT, idx, (LPARAM)rowHeightPx(rows[i]));
+#ifdef ET_DEBUG
+        dbgIdx[i] = idx;
+        { std::FILE* df = std::fopen((store.path() + ".rebuild.log").c_str(), "a");
+          wchar_t clsBuf[64] = {0}; GetClassNameW(listBox, clsBuf, 64);
+          RECT lr{}; GetWindowRect(listBox, &lr);
+          std::string clsA; for (wchar_t c : std::wstring(clsBuf)) clsA += (char)c;
+          if (df) { std::fprintf(df, "  i=%zu idx=%d cntAfter=%lld cls=%s rect=%dx%d\n", i, idx,
+              (long long)SendMessageW(listBox, LB_GETCOUNT, 0, 0), clsA.c_str(),
+              lr.right - lr.left, lr.bottom - lr.top); std::fclose(df); } }
+#endif
     }
     if (selRow >= (int)rows.size()) selRow = -1;
     SendMessageW(listBox, LB_SETTOPINDEX, topIdx < (int)rows.size() ? topIdx : 0, 0);
     InvalidateRect(listBox, nullptr, TRUE);
     InvalidateRect(panel, nullptr, FALSE);
     InvalidateRect(strip, nullptr, FALSE);
+#ifdef ET_DEBUG
+    { std::FILE* df = std::fopen((store.path() + ".rebuild.log").c_str(), "a");
+      if (df) { std::fprintf(df, "activeListId=%s list=%p snapTasks=%zu rows=%zu lbCount=%lld lbHandle=%p isWin=%d\n",
+          activeListId.c_str(), (void*)activeList(), snap.tasks.size(), rows.size(),
+          (long long)SendMessageW(listBox, LB_GETCOUNT, 0, 0), (void*)listBox, (int)IsWindow(listBox));
+        if (!dbgIdx.empty()) std::fprintf(df, "   insert0=%d\n", dbgIdx[0]);
+        std::fclose(df); } }
+#endif
 }
 
 void App::refresh() {
@@ -1037,17 +1059,17 @@ LRESULT CALLBACK App::ListProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWO
             di->lpszText = buf.data();
             return 0;
         }
-        return DefWindowProcW(h, m, w, l);
+        return DefSubclassProc(h, m, w, l);
     }
     case WM_LBUTTONDOWN: {
         DWORD hit = (DWORD)SendMessageW(h, LB_ITEMFROMPOINT, 0, MAKELPARAM(GET_X_LPARAM(l), GET_Y_LPARAM(l)));
         int idx = GET_INDEX(hit);
-        if (GET_HITTESTCODE(hit) == LBHT_NOWHERE) return DefWindowProcW(h, m, w, l);
+        if (GET_HITTESTCODE(hit) == LBHT_NOWHERE) return DefSubclassProc(h, m, w, l);
         RECT rc; SendMessageW(h, LB_GETITEMRECT, idx, (LPARAM)&rc);
         RECT cl; GetClientRect(h, &cl);
         int cbx = cl.right - D(48);
         if (GET_X_LPARAM(l) >= cbx) { a->toggleRowAt(idx); return 0; }
-        return DefWindowProcW(h, m, w, l);
+        return DefSubclassProc(h, m, w, l);
     }
     case WM_LBUTTONDBLCLK: {
         DWORD hit = (DWORD)SendMessageW(h, LB_ITEMFROMPOINT, 0, MAKELPARAM(GET_X_LPARAM(l), GET_Y_LPARAM(l)));
@@ -1059,10 +1081,10 @@ LRESULT CALLBACK App::ListProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWO
         // 悬停显示全名 (tooltip 简化: 标题两行截断, 悬停读全名)
         TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, h, 0 };
         TrackMouseEvent(&tme);
-        return DefWindowProcW(h, m, w, l);
+        return DefSubclassProc(h, m, w, l);
     }
     default:
-        return DefWindowProcW(h, m, w, l);
+        return DefSubclassProc(h, m, w, l);
     }
 }
 
