@@ -20,6 +20,7 @@ inline constexpr UINT WM_APP_DB = WM_APP + 21;
 struct CmdOutcome {
     Result<DbSnapshot> snap;
     std::string note;            // 附带数据: 新任务ID / 确认影响数 / 错误码等
+    std::vector<TaskRow> group;  // 撤销缓存: 写前整组状态 (勾选类操作)
     CmdOutcome(Result<DbSnapshot> s) : snap(std::move(s)) {}
     CmdOutcome(Result<DbSnapshot> s, std::string n) : snap(std::move(s)), note(std::move(n)) {}
 };

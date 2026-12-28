@@ -71,7 +71,8 @@ if(WIN32)
     src/platform/et_platform.cpp
     src/application/et_worker.cpp
     src/ui/et_app.cpp
-    src/ui/et_form.cpp)
+    src/ui/et_form.cpp
+    src/ui/et_m2.cpp)
   target_link_libraries(EdgeTasks PRIVATE EtStorage)
   target_compile_definitions(EdgeTasks PRIVATE
     UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)

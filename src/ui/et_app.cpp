@@ -170,6 +170,11 @@ bool App::init(HINSTANCE hi, const std::wstring& cmdLine) {
                               LBS_OWNERDRAWVARIABLE | LBS_NOINTEGRALHEIGHT | LBS_NOTIFY | LBS_HASSTRINGS,
                               0, 0, 10, 10, panel, (HMENU)100, hi, nullptr);
     SetWindowSubclass(listBox, ListProc, 1, 0);
+    searchBox = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+        WS_CHILD | ES_AUTOHSCROLL | WS_TABSTOP,
+        0, 0, 10, 10, panel, (HMENU)101, hi, nullptr);
+    SendMessageW(searchBox, WM_SETFONT, (WPARAM)fBody, TRUE);
+    ShowWindow(searchBox, SW_HIDE);
     // 悬停读全名 (规格 6.2)
     tip = CreateWindowExW(0, TOOLTIPS_CLASS, nullptr,
                           WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP,
@@ -267,9 +272,20 @@ void App::drainResults() {
                     postFire([tid, target, exp, ids = &ids, clk = &clock](Store& st, int64_t) -> CmdOutcome {
                         (void)exp;
                         Services svc(st, *ids, *clk);
+                        std::vector<TaskRow> group;
+                        if (auto pre = st.loadSnapshot(); pre.ok()) {
+                            if (const TaskRow* t = pre->findTask(tid)) {
+                                std::string rootId = t->isRoot() ? t->id : *t->parentId;
+                                for (auto& x : pre->tasks)
+                                    if (x.id == rootId || (x.parentId && *x.parentId == rootId && !x.removed()))
+                                        group.push_back(x);
+                            }
+                        }
                         int impact = 0; std::string note = target ? "complete" : "reopen";
                         auto r = svc.setCompleted(tid, target, true, impact);
-                        return CmdOutcome(std::move(r), note);
+                        CmdOutcome out(std::move(r), note);
+                        out.group = std::move(group);
+                        return out;
                     });
                 }
             } else {
@@ -278,6 +294,12 @@ void App::drainResults() {
             continue;
         }
         applyCommitted(*d.out.snap);
+        if (d.out.snap.ok() && (d.out.note == "complete" || d.out.note == "reopen")
+            && !d.out.group.empty()) {
+            dbLog("undo cache set n=%d", (int)d.out.group.size());
+            undoGroup = d.out.group;          // 5 秒精确撤销窗口 (规格 7.1)
+            undoDeadline = GetTickCount() + 5000;
+        }
     }
 }
 
@@ -287,18 +309,40 @@ int App::runMessageLoop() {
         if (msg.message == WM_APP_REOPEN) { expand(); continue; }
         if (msg.message == WM_APP_DB) { drainResults(); continue; }
         // 快捷键统一处理: 焦点可能在面板本身或列表框子窗口
-        if ((msg.hwnd == panel || msg.hwnd == listBox) &&
+        if ((msg.hwnd == panel || msg.hwnd == listBox || msg.hwnd == searchBox) &&
             (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN)) {
             bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
             if (msg.wParam == 'N' && ctrl && shift) { newList(); continue; }
             if (msg.wParam == 'N' && ctrl) { newTask(std::nullopt); continue; }
-            if (msg.wParam == VK_F2) { renameActiveList(); continue; }
-            if (msg.wParam == VK_ESCAPE && !collapsed) { collapse(); continue; }
+            if (msg.wParam == 'Z' && ctrl) { undoToggle(); continue; }
+            if (msg.wParam == 'F' && ctrl) {
+                searchActive = true;
+                ShowWindow(searchBox, SW_SHOW); SetWindowTextW(searchBox, L"");
+                setSearchText(L""); SetFocus(searchBox);
+                InvalidateRect(panel, nullptr, TRUE);
+                continue;
+            }
+            if (msg.wParam == VK_F2 && !ctrl) { renameActiveList(); continue; }
+            if (msg.wParam == VK_ESCAPE) {
+                if (searchActive) {   // Esc 先退出搜索浮层, 再收起 (规格 6.4)
+                    searchActive = false; ShowWindow(searchBox, SW_HIDE);
+                    setSearchText(L""); InvalidateRect(panel, nullptr, TRUE);
+                    SetFocus(listBox);
+                    continue;
+                }
+                if (!collapsed) { collapse(); continue; }
+            }
+            if (msg.hwnd == listBox && alt) {
+                if (msg.wParam == VK_UP) { nudge(-1); continue; }
+                if (msg.wParam == VK_DOWN) { nudge(+1); continue; }
+            }
             if (msg.hwnd == listBox && msg.message == WM_KEYDOWN) {
                 int cur = (int)SendMessageW(listBox, LB_GETCURSEL, 0, 0);
                 if (msg.wParam == VK_SPACE && cur >= 0) { toggleRowAt(cur); continue; }
                 if (msg.wParam == VK_RETURN && cur >= 0) { editTaskAt(cur); continue; }
+                if (msg.wParam == VK_DELETE && cur >= 0) { deleteRowAt(cur); continue; }
             }
         }
         if (!IsDialogMessageW(panel, &msg)) {
@@ -347,13 +391,20 @@ void App::rebuildRows() {
     if (list) {
         auto all = allTaskPtrs();
         for (auto* r : orderedPendingRoots(*list, all)) {
-            rows.push_back({0, r->id});
+            bool rootHit = searchHit(r->title);
+            std::vector<const TaskRow*> st;
             for (auto* c : childrenOf(r->id, all))
-                if (!c->removed()) rows.push_back({1, c->id});
+                if (!c->removed()) st.push_back(c);
+            bool anyStep = false;
+            for (auto* c : st) if (searchHit(c->title)) anyStep = true;
+            if (!rootHit && !anyStep) continue;   // 搜索过滤 (临时, 小条不受影响)
+            rows.push_back({0, r->id});
+            for (auto* c : st)
+                if (rootHit || searchHit(c->title)) rows.push_back({1, c->id});
         }
         if (showDone) {
             for (auto* r : orderedDoneRoots(*list, all))
-                rows.push_back({2, r->id});
+                if (searchHit(r->title)) rows.push_back({2, r->id});
         }
     }
     SendMessageW(listBox, LB_RESETCONTENT, 0, 0);
@@ -595,6 +646,7 @@ void App::drawPanel(HDC dc, const RECT& cl) {
         SetTextColor(dc, kGray);
         DrawTextW(dc, list ? u8to16(sortModeLabel(list->sortMode)).c_str() : L"", -1, &rr,
                   DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        if (!searchActive) zones.push_back({rr, Z_SORT});
         y += D(26);
         HPEN p = CreatePen(PS_SOLID, 1, kLine);
         HPEN op = (HPEN)SelectObject(dc, p);
@@ -635,8 +687,12 @@ void App::drawPanel(HDC dc, const RECT& cl) {
         SelectObject(dc, fGlyph);
         RECT t = add;
         DrawTextW(dc, L"＋", -1, &t, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-        // 列表区域
+        // 列表区域 (搜索激活时首行让位给输入框)
         RECT listRc{ D(2), y, W - D(2), by - D(2) };
+        if (searchActive) {
+            MoveWindow(searchBox, D(8), y + D(2), W - D(16), D(26), TRUE);
+            listRc.top += D(32);
+        }
         MoveWindow(listBox, listRc.left, listRc.top,
                    listRc.right - listRc.left, listRc.bottom - listRc.top, TRUE);
     }
@@ -654,6 +710,7 @@ void App::hitZoneClick(int id) {
     case Z_MORE: { POINT pt{0, 0}; GetCursorPos(&pt); showListMenu(pt); } break;
     case Z_ADDTASK: newTask(std::nullopt); break;
     case Z_DONE: showDone = !showDone; rebuildRows(); break;
+    case Z_SORT: { POINT pt{0, 0}; GetCursorPos(&pt); sortMenu(pt); } break;
     }
 }
 
@@ -794,6 +851,16 @@ void App::toggleRowAt(int idx) {
     // 提交给 worker: 需要确认时返回 kNeedConfirm, drainResults 弹确认框后重放
     postFire([tid, target, ids = &ids, clk = &clock](Store& st, int64_t) -> CmdOutcome {
         Services svc(st, *ids, *clk);
+        // 写前整组快照 (撤销用: 根+全部未删步骤)
+        std::vector<TaskRow> group;
+        if (auto pre = st.loadSnapshot(); pre.ok()) {
+            if (const TaskRow* t = pre->findTask(tid)) {
+                std::string rootId = t->isRoot() ? t->id : *t->parentId;
+                for (auto& x : pre->tasks)
+                    if (x.id == rootId || (x.parentId && *x.parentId == rootId && !x.removed()))
+                        group.push_back(x);
+            }
+        }
         int impact = 0;
         auto r = svc.setCompleted(tid, target, false, impact);
         if (!r.ok() && r.error().code == kNeedConfirm) {
@@ -801,7 +868,9 @@ void App::toggleRowAt(int idx) {
             e.field = tid;   // 携带 taskId 供确认后重放
             return CmdOutcome(Result<DbSnapshot>(e), target ? "complete" : "reopen");
         }
-        return CmdOutcome(std::move(r), target ? "complete" : "reopen");
+        CmdOutcome out(std::move(r), target ? "complete" : "reopen");
+        out.group = std::move(group);
+        return out;
     });
 }
 
@@ -918,6 +987,8 @@ void App::showListMenu(POINT pt) {
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, 2001, L"新建清单…");
+    AppendMenuW(menu, MF_STRING, 2002, L"管理清单…");
+    AppendMenuW(menu, MF_STRING, 2003, L"回收站…");
     SetForegroundWindow(panel);
     int sel = (int)TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY,
                                   pt.x, pt.y, 0, panel, nullptr);
@@ -925,6 +996,8 @@ void App::showListMenu(POINT pt) {
     if (sel >= 1000 && sel - 1000 < (int)ids2.size())
         selectListAsync(ids2[(size_t)(sel - 1000)]);
     else if (sel == 2001) newList();
+    else if (sel == 2002) manageLists();
+    else if (sel == 2003) trashDialog();
 }
 
 void App::showMainMenu(POINT pt) {
@@ -932,6 +1005,9 @@ void App::showMainMenu(POINT pt) {
     AppendMenuW(menu, MF_STRING, 3001, L"重命名当前清单…");
     AppendMenuW(menu, MF_STRING, 3002, privacy ? L"隐私模式: 开" : L"隐私模式: 关");
     AppendMenuW(menu, MF_STRING, 3003, L"重置窗口位置");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, 3005, L"回收站…");
+    AppendMenuW(menu, MF_STRING, 3006, L"管理清单…");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, 3004, L"完全退出");
     SetForegroundWindow(panel);
@@ -949,6 +1025,8 @@ void App::showMainMenu(POINT pt) {
         panelXDip = 12; panelYDip = 48; stripRatio = 0.09;
         positionPanel(); positionStrip(); saveWindowPrefs();
     } break;
+    case 3005: trashDialog(); break;
+    case 3006: manageLists(); break;
     case 3004: doExit(true); break;
     }
 }
@@ -978,6 +1056,15 @@ LRESULT App::onPanel(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_APP_DB:
         drainResults();
+        return 0;
+    case WM_COMMAND:
+        if (LOWORD(w) == 101 && HIWORD(w) == EN_CHANGE) {
+            dbLog("search EN_CHANGE");
+            std::wstring v((size_t)GetWindowTextLengthW(searchBox), L'\0');
+            GetWindowTextW(searchBox, v.data(), (int)v.size() + 1);
+            setSearchText(v);
+            return 0;
+        }
         return 0;
     case WM_PAINT: {
         PAINTSTRUCT ps;
@@ -1171,6 +1258,14 @@ LRESULT App::onStrip(HWND h, UINT m, WPARAM w, LPARAM l) {
 }
 
 LRESULT CALLBACK App::ListProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
+    if (m == WM_CONTEXTMENU) {   // 行右键: 编辑/子任务/移动/删除
+        POINT sp{ (SHORT)LOWORD(l), (SHORT)HIWORD(l) };
+        if (l == -1 || (LONG)l == -1) GetCursorPos(&sp);
+        POINT cp = sp; ScreenToClient(h, &cp);
+        int idx = (int)SendMessageW(h, LB_ITEMFROMPOINT, 0, MAKELPARAM(GET_X_LPARAM(cp.x), GET_Y_LPARAM(cp.y)));
+        if (idx >= 0 && HIWORD(idx) == 0) { self->taskMenuAt(LOWORD(idx), sp); return 0; }
+        return 0;
+    }
     App* a = App::self;
     switch (m) {
     case WM_NOTIFY: {

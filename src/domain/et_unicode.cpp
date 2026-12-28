@@ -248,4 +248,10 @@ bool hasNewline(std::string_view utf8) {
     return false;
 }
 
+std::string caseFoldUtf8(std::string_view s) {
+    std::string r; r.reserve(s.size());
+    for (char ch : s) r.push_back((ch >= 'A' && ch <= 'Z') ? char(ch - 'A' + 'a') : ch);
+    return r;
+}
+
 }  // namespace et

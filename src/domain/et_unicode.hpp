@@ -35,3 +35,8 @@ bool hasNewline(std::string_view utf8);
 uint32_t combiningClass(uint32_t cp);
 
 }  // namespace et
+
+namespace et {
+// 简易大小写折叠 (ASCII; CJK 恒等) — 搜索用
+std::string caseFoldUtf8(std::string_view s);
+}

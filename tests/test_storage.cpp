@@ -4,6 +4,7 @@
 #include "sqlite3.h"
 #include "test_util.hpp"
 #include <cstdio>
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <random>
@@ -309,6 +310,198 @@ static void test_position_rules() {
     st.close();
 }
 
+
+// ---------- M2: 回收站 / 移动 / 排序 / 归档 / 撤销 ----------
+static void test_m2_trash() {
+    TmpDir dir; SeqId ids; FixedClock clk(1000);
+    Store st; CHECK(st.open(dir.p.string(), ids).ok());
+    Services svc(st, ids, clk);
+    auto snap = st.loadSnapshot();
+    std::string L = snap->lists[0].id;
+    std::string id, r1, s1, s2;
+    Services::TaskForm f;
+    f.title = "r1"; CHECK(svc.addTask(L, std::nullopt, f, id).ok()); r1 = id;
+    f.title = "s1"; CHECK(svc.addTask(L, r1, f, id).ok()); s1 = id;
+    f.title = "s2"; CHECK(svc.addTask(L, r1, f, id).ok()); s2 = id;
+    int impact = 0;
+    // 根删除需确认 (有 2 个活动步骤)
+    auto d0 = svc.deleteTask(r1, false, impact);
+    CHECK(!d0.ok() && d0.error().code == kNeedConfirm && d0.error().message == "2");
+    // 单删 s1: mark=1000
+    CHECK(svc.deleteTask(s1, true, impact).ok());
+    auto sn = st.loadSnapshot();
+    const TaskRow* t1 = sn->findTask(s1);
+    CHECK(t1 && t1->removed() && *t1->deletedAt == 1000);
+    // 父仍删除前, 单独恢复子项被拒? 不 — 这里父未删; 测 s1 恢复
+    // 根删除: mark 须避让 1000 -> 1001
+    CHECK(svc.deleteTask(r1, true, impact).ok());
+    sn = st.loadSnapshot();
+    const TaskRow* tr = sn->findTask(r1);
+    const TaskRow* t2 = sn->findTask(s2);
+    CHECK(tr && *tr->deletedAt == 1001);
+    CHECK(t2 && *t2->deletedAt == 1001);        // 同批
+    CHECK(t1 && *t1->deletedAt == 1000);        // 保留原时间
+    // 回收站任务不可勾选
+    auto tg = svc.setCompleted(r1, false, true, impact);
+    CHECK(!tg.ok() && tg.error().code == "task.deleted");
+    // 恢复根: 只还原同批 (s2), s1 仍在回收站
+    CHECK(svc.restoreTask(r1).ok());
+    sn = st.loadSnapshot();
+    CHECK(!sn->findTask(r1)->removed() && !sn->findTask(s2)->removed());
+    CHECK(sn->findTask(s1)->removed());
+    // s1 的父未删 -> 可单独恢复
+    CHECK(svc.restoreTask(s1).ok());
+    sn = st.loadSnapshot();
+    CHECK(!sn->findTask(s1)->removed());
+    // 父删后单独恢复子项被拒
+    CHECK(svc.deleteTask(s1, true, impact).ok());
+    CHECK(svc.deleteTask(r1, true, impact).ok());
+    auto rs = svc.restoreTask(s1);
+    CHECK(!rs.ok() && rs.error().code == "task.parentDeleted");
+    // 彻底删除: 根连同步骤
+    CHECK(svc.restoreTask(r1).ok());
+    CHECK(svc.purgeTask(r1).ok());
+    sn = st.loadSnapshot();
+    CHECK(!sn->findTask(r1) && !sn->findTask(s1) && !sn->findTask(s2));
+    st.close();
+}
+
+static void test_m2_move_nudge() {
+    TmpDir dir; SeqId ids; FixedClock clk(2000);
+    Store st; CHECK(st.open(dir.p.string(), ids).ok());
+    Services svc(st, ids, clk);
+    auto snap = st.loadSnapshot();
+    std::string L = snap->lists[0].id;
+    std::string id, r1, r2;
+    Services::TaskForm f;
+    f.title = "r1"; CHECK(svc.addTask(L, std::nullopt, f, id).ok()); r1 = id;
+    f.title = "s1"; CHECK(svc.addTask(L, r1, f, id).ok()); std::string s1 = id;
+    f.title = "r2"; CHECK(svc.addTask(L, std::nullopt, f, id).ok()); r2 = id;
+    auto cl = svc.createList("第二清单");
+    CHECK(cl.ok());
+    std::string L2 = cl->lists[1].id;
+    // 跨清单移动: 步骤随行, 目标 max+1
+    CHECK(svc.moveTask(r1, L2).ok());
+    auto sn = st.loadSnapshot();
+    const TaskRow* t = sn->findTask(r1);
+    const TaskRow* ts = sn->findTask(s1);
+    CHECK(t && t->listId == L2 && t->position == 0);
+    CHECK(ts && ts->listId == L2);
+    // 子任务不能单独移动
+    auto mv = svc.moveTask(s1, L);
+    CHECK(!mv.ok() && mv.error().code == "task.stepMove");
+    // 归档清单拒绝作为目标
+    CHECK(svc.archiveList(L2, true).ok());
+    auto mv2 = svc.moveTask(r2, L2);
+    CHECK(!mv2.ok() && mv2.error().code == "list.inactive");
+    // 归档的当前清单自动切走
+    sn = st.loadSnapshot();
+    CHECK(sn->pref("activeListId") == L);
+    CHECK(svc.archiveList(L2, false).ok());
+    // r1 移回后追加到末位 (r2=0, r1=1); nudge 上移交换
+    CHECK(svc.moveTask(r1, L).ok());
+    sn = st.loadSnapshot();
+    // 序号允许间隙: r2 保持 1, r1 追加 max+1=2
+    CHECK(sn->findTask(r1)->position == 2 && sn->findTask(r2)->position == 1);
+    CHECK(svc.nudgeTask(r1, -1).ok());
+    sn = st.loadSnapshot();
+    CHECK(sn->findTask(r1)->position == 1 && sn->findTask(r2)->position == 2);
+    // 自动模式拒绝 nudge
+    CHECK(svc.setSortMode(L, SortMode::Priority).ok());
+    auto nd = svc.nudgeTask(r1, -1);
+    CHECK(!nd.ok() && nd.error().code == "sort.auto");
+    st.close();
+}
+
+static void test_m2_list_ops() {
+    TmpDir dir; SeqId ids; FixedClock clk(3000);
+    Store st; CHECK(st.open(dir.p.string(), ids).ok());
+    Services svc(st, ids, clk);
+    auto snap = st.loadSnapshot();
+    std::string L = snap->lists[0].id;
+    auto c2 = svc.createList("临时"); CHECK(c2.ok()); std::string L2 = c2->lists[1].id;
+    int impact = 0;
+    // 非空清单不可删
+    std::string id; Services::TaskForm f; f.title = "x";
+    CHECK(svc.addTask(L2, std::nullopt, f, id).ok());
+    auto dl = svc.deleteList(L2, true, impact);
+    CHECK(!dl.ok() && dl.error().code == "list.notEmpty");
+    // 空清单删除需确认
+    CHECK(svc.purgeTask(id).ok());
+    auto dl0 = svc.deleteList(L2, false, impact);
+    CHECK(!dl0.ok() && dl0.error().code == kNeedConfirm);
+    CHECK(svc.deleteList(L2, true, impact).ok());
+    snap = st.loadSnapshot();
+    CHECK(snap->lists.size() == 1);
+    // 最后一个活动清单不可归档/删除
+    auto ar = svc.archiveList(L, true);
+    CHECK(!ar.ok() && ar.error().code == "list.lastActive");
+    auto dl2 = svc.deleteList(L, true, impact);
+    CHECK(!dl2.ok() && dl2.error().code == "list.lastActive");
+    // 重排: 三清单 A(0) B(1) C(2), B 上移 -> B(0) A(1)
+    auto cb = svc.createList("B"); auto cc = svc.createList("C");
+    std::string LB = cb->lists[1].id, LC = cc->lists[2].id;
+    CHECK(svc.reorderList(LB, -1).ok());
+    snap = st.loadSnapshot();
+    std::vector<const ListRow*> all;
+    for (auto& l : snap->lists) all.push_back(&l);
+    std::stable_sort(all.begin(), all.end(), [](auto a, auto b){ return a->position < b->position; });
+    CHECK(all[0]->id == LB && all[1]->id == L && all[2]->id == LC);
+    st.close();
+}
+
+static void test_m2_sort_undo() {
+    TmpDir dir; SeqId ids; FixedClock clk(4000);
+    Store st; CHECK(st.open(dir.p.string(), ids).ok());
+    Services svc(st, ids, clk);
+    auto snap = st.loadSnapshot();
+    std::string L = snap->lists[0].id;
+    std::vector<std::string> ids2;
+    std::string fid;
+    Services::TaskForm f;
+    f.title = "低优先"; f.priority = 0; f.dueAt = 9000; CHECK(svc.addTask(L, std::nullopt, f, fid).ok()); ids2.push_back(fid);
+    f.title = "高优先"; f.priority = 2; f.dueAt = 7000; CHECK(svc.addTask(L, std::nullopt, f, fid).ok()); ids2.push_back(fid);
+    f.title = "无期限普通"; f.priority = 1; f.dueAt = std::nullopt; CHECK(svc.addTask(L, std::nullopt, f, fid).ok()); ids2.push_back(fid);
+    std::vector<const TaskRow*> all;
+    auto sn = st.loadSnapshot();
+    for (auto& x : sn->tasks) all.push_back(&x);
+    const ListRow* lr = sn->findList(L);
+    // 手动: 创建顺序
+    auto ord = orderedPendingRoots(*lr, std::span<const TaskRow* const>(all));
+    CHECK(ord.size() == 3 && ord[0]->id == ids2[0]);
+    // 优先级: 高优先 第一
+    CHECK(svc.setSortMode(L, SortMode::Priority).ok());
+    sn = st.loadSnapshot(); all.clear();
+    for (auto& x : sn->tasks) all.push_back(&x);
+    lr = sn->findList(L);
+    ord = orderedPendingRoots(*lr, std::span<const TaskRow* const>(all));
+    CHECK(ord[0]->id == ids2[1] && ord[2]->id == ids2[0]);
+    // 期限: 最早 7000 第一, 无期限最后
+    CHECK(svc.setSortMode(L, SortMode::Due).ok());
+    sn = st.loadSnapshot(); all.clear();
+    for (auto& x : sn->tasks) all.push_back(&x);
+    lr = sn->findList(L);
+    ord = orderedPendingRoots(*lr, std::span<const TaskRow* const>(all));
+    CHECK(ord[0]->id == ids2[1] && ord.back()->id == ids2[2]);
+    // 撤销勾选: 缓存写前组状态 -> undoToggle 恢复
+    int impact = 0;
+    std::vector<TaskRow> group;
+    sn = st.loadSnapshot();
+    group.push_back(*sn->findTask(ids2[1]));
+    CHECK(svc.setCompleted(ids2[1], true, true, impact).ok());
+    sn = st.loadSnapshot();
+    CHECK(sn->findTask(ids2[1])->done());
+    CHECK(svc.undoToggle(group).ok());
+    sn = st.loadSnapshot();
+    CHECK(!sn->findTask(ids2[1])->done());
+    // 撤销不存在的行 -> 拒绝
+    std::vector<TaskRow> bogus = group;
+    bogus[0].id = "no-such-id";
+    auto u2 = svc.undoToggle(bogus);
+    CHECK(!u2.ok() && u2.error().code == "undo.changed");
+    st.close();
+}
+
 int main() {
     RUN(test_fresh_create_and_persist);
     RUN(test_services_roundtrip_utf8);
@@ -317,5 +510,9 @@ int main() {
     RUN(test_reject_higher_version);
     RUN(test_reject_empty_file_and_bad_dir);
     RUN(test_position_rules);
+    RUN(test_m2_trash);
+    RUN(test_m2_move_nudge);
+    RUN(test_m2_list_ops);
+    RUN(test_m2_sort_undo);
     return report("storage");
 }

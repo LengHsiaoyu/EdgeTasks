@@ -72,6 +72,13 @@ public:
     bool privacy = false;
     int64_t uiRevision = 0;
 
+    // ---- M2 状态 ----
+    std::wstring search;              // 临时标题搜索 (不持久化, 小条不受影响)
+    bool searchActive = false;
+    HWND searchBox = nullptr;
+    std::vector<TaskRow> undoGroup;   // 勾选撤销缓存 (5s)
+    DWORD undoDeadline = 0;
+
     // ---- 状态 ----
     bool collapsed = false;
     bool showDone = false;
@@ -121,6 +128,18 @@ public:
     void newList();
     void renameActiveList();
     void selectListAsync(std::string listId);
+    // M2
+    void sortMenu(POINT pt);
+    void taskMenuAt(int rowIdx, POINT pt);
+    void deleteRowAt(int idx);
+    void moveTaskMenu(const std::string& taskId);
+    void setSortAsync(std::string listId, SortMode m);
+    void undoToggle();
+    void nudge(int dir);
+    void trashDialog();
+    void manageLists();
+    bool searchHit(const std::string& title8) const;
+    void setSearchText(const std::wstring& w);
     void showListMenu(POINT ptScreen);
     void showMainMenu(POINT ptScreen);
     void doExit(bool fromTray);

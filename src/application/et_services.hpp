@@ -35,6 +35,26 @@ public:
     // 把已完成的根任务重开回原手动位置: M1 中重开只是清完成时间, 位置不变 (规格 8 演示)。
     Result<DbSnapshot> reopenDoneRoot(std::string_view taskId);
 
+    // ---- M2: 组织任务 ----
+    Result<DbSnapshot> setSortMode(std::string_view listId, SortMode mode);
+    // 删除 (回收站): 根项带未完成步骤时需确认, impact=受影响步骤数
+    Result<DbSnapshot> deleteTask(std::string_view taskId, bool confirmed, int& outImpact);
+    // 恢复: 根项只还原同批 (deletedAt 相同) 步骤; 父仍删除时拒绝单独恢复子项
+    Result<DbSnapshot> restoreTask(std::string_view taskId);
+    Result<DbSnapshot> purgeTask(std::string_view taskId);   // 彻底删除 (含步骤)
+    // 跨清单移动根任务: 全部子项随行, 目标追加 max+1, 非活动目标拒绝
+    Result<DbSnapshot> moveTask(std::string_view taskId, std::string_view targetListId);
+    // Alt+↑/↓ 同级微调: 手动模式下与相邻可见未完成根互换序号
+    Result<DbSnapshot> nudgeTask(std::string_view taskId, int dir);
+    // 归档/取消归档; 活动清单数不得变 0; 当前清单消失时切到排序第一活动清单
+    Result<DbSnapshot> archiveList(std::string_view listId, bool archive);
+    // 删除清单: 仅允许数据库中无任何任务行的清单
+    Result<DbSnapshot> deleteList(std::string_view listId, bool confirmed, int& outImpact);
+    // 清单重排: 与相邻位置交换
+    Result<DbSnapshot> reorderList(std::string_view listId, int dir);
+    // 撤销勾选: 恢复缓存的整组状态; 组内任何行 updated_at 已变化则拒绝
+    Result<DbSnapshot> undoToggle(const std::vector<TaskRow>& group);
+
     // 偏好写入 (窗口位置等)
     Result<DbSnapshot> setPrefNow(std::string_view key, std::string_view value);
 
