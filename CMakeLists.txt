@@ -69,6 +69,7 @@ if(WIN32)
   add_executable(EdgeTasks WIN32
     src/app/main.cpp
     src/platform/et_platform.cpp
+    src/application/et_worker.cpp
     src/ui/et_app.cpp
     src/ui/et_form.cpp)
   target_link_libraries(EdgeTasks PRIVATE EtStorage)

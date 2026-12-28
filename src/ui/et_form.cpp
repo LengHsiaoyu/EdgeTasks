@@ -218,8 +218,10 @@ enum {
 struct TaskFormState {
     App* app;
     FormOutcome* out;
+    FormTarget target;
     std::wstring err;
     HFONT font = nullptr;
+    bool submitting = false;
 };
 static TaskFormState* g_tf = nullptr;
 
@@ -238,6 +240,8 @@ static LRESULT CALLBACK TaskFormProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_COMMAND:
         switch (LOWORD(w)) {
         case IDC_SAVE: {
+            if (st->submitting) return 0;
+            dbLog("IDC_SAVE enter submitting=%d", (int)st->submitting);
             auto get = [&](int id) {
                 std::wstring v((size_t)GetWindowTextLengthW(GetDlgItem(h, id)), L'\0');
                 GetWindowTextW(GetDlgItem(h, id), v.data(), (int)v.size() + 1);
@@ -254,18 +258,27 @@ static LRESULT CALLBACK TaskFormProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             int64_t ms = 0; std::wstring err;
             if (!due.empty()) {
                 if (!parseDueText(due, ms, err)) {
+                    dbLog("IDC_SAVE due-parse-fail due=[%s]", u16to8(due).c_str());
                     SetWindowTextW(GetDlgItem(h, IDC_ERR), err.c_str());
                     return 0;
                 }
                 f.dueAt = ms;
             }
-            // 域校验
+            // 即时校验 (worker 内还有最终校验)
+            dbLog("IDC_SAVE title=[%s] due=[%s] notes_len=%d", f.title.c_str(), u16to8(due).c_str(), (int)f.notes.size());
             auto tr = validateTaskTitle(f.title);
-            if (!tr.ok()) { SetWindowTextW(GetDlgItem(h, IDC_ERR), u8to16(tr.error().message).c_str()); return 0; }
+            if (!tr.ok()) { dbLog("IDC_SAVE title-invalid"); SetWindowTextW(GetDlgItem(h, IDC_ERR), u8to16(tr.error().message).c_str()); return 0; }
             if (!f.notes.empty()) {
                 auto nr = validateNotes(f.notes);
                 if (!nr.ok()) { SetWindowTextW(GetDlgItem(h, IDC_ERR), u8to16(nr.error().message).c_str()); return 0; }
             }
+            // 提交到 worker 并等待; 失败保留输入 (规格 §5)
+            st->submitting = true;
+            EnableWindow(GetDlgItem(h, IDC_SAVE), FALSE);
+            std::wstring serr = st->app ? st->app->submitWrite(st->target, f) : L"内部错误";
+            EnableWindow(GetDlgItem(h, IDC_SAVE), TRUE);
+            st->submitting = false;
+            if (!serr.empty()) { SetWindowTextW(GetDlgItem(h, IDC_ERR), serr.c_str()); return 0; }
             st->out->values = f;
             st->out->saved = true;
             st->out->addStep = false;
@@ -293,8 +306,8 @@ static LRESULT CALLBACK TaskFormProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     return DefWindowProcW(h, m, w, l);
 }
 
-FormOutcome showTaskForm(HWND parent, int dpi, const wchar_t* caption,
-                         const Services::TaskForm* init, bool isRoot, bool allowStep) {
+FormOutcome showTaskForm(App* app, HWND parent, int dpi, const wchar_t* caption,
+                         const Services::TaskForm* init, const FormTarget& target) {
     FormOutcome out;
     static bool reg = false;
     WNDCLASSW wc{};
@@ -304,9 +317,10 @@ FormOutcome showTaskForm(HWND parent, int dpi, const wchar_t* caption,
     wc.lpszClassName = L"EdgeTasksForm";
     if (!reg) { RegisterClassW(&wc); reg = true; }
 
+    bool isRoot = !target.parentId.has_value();
     int W = 360, HH = isRoot ? 330 : 300;
     Modal md;
-    TaskFormState st{ App::self, &out, {}, nullptr };
+    TaskFormState st{ app, &out, target, {}, nullptr, false };
     g_tf = &st;
     RECT rc{ 0, 0, MulDiv(W, dpi, 96), MulDiv(HH, dpi, 96) };
     AdjustWindowRect(&rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, FALSE);
@@ -363,7 +377,7 @@ FormOutcome showTaskForm(HWND parent, int dpi, const wchar_t* caption,
         SendMessageW(eErr, WM_SETFONT, (WPARAM)f, TRUE);
     }
     int by = HH - 46;
-    if (allowStep) mkButton(h, dpi, L"＋ 添加子任务", 16, by, 130, 30, IDC_STEP);
+    if (target.allowAddStep) mkButton(h, dpi, L"＋ 添加子任务", 16, by, 130, 30, IDC_STEP);
     mkButton(h, dpi, L"取消", W - 180, by, 80, 30, IDC_CANCEL);
     mkButton(h, dpi, L"保存", W - 92, by, 76, 30, IDC_SAVE, true);
 
@@ -390,6 +404,8 @@ struct PromptState {
     std::wstring* inout;
     std::wstring* err;
     App* app;
+    FormTarget target;
+    bool submitting = false;
 };
 static PromptState* g_ps = nullptr;
 
@@ -398,11 +414,12 @@ static LRESULT CALLBACK PromptProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (!st) return DefWindowProcW(h, m, w, l);
     switch (m) {
     case WM_CLOSE:
-        if (g_modal) g_modal->closed = true;
-        DestroyWindow(h);
+        if (!st->submitting && g_modal) g_modal->closed = true;
+        if (!st->submitting) DestroyWindow(h);
         return 0;
     case WM_COMMAND:
         if (LOWORD(w) == IDC_PROMPT_OK || (HIWORD(w) == BN_CLICKED && LOWORD(w) == IDC_PROMPT_EDIT)) {
+            if (st->submitting) return 0;
             std::wstring v((size_t)GetWindowTextLengthW(GetDlgItem(h, IDC_PROMPT_EDIT)), L'\0');
             GetWindowTextW(GetDlgItem(h, IDC_PROMPT_EDIT), v.data(), (int)v.size() + 1);
             std::string s = u16to8(v);
@@ -413,6 +430,13 @@ static LRESULT CALLBACK PromptProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 DestroyWindow(h);
                 return 0;
             }
+            // 提交 worker 等待; 失败保留输入
+            st->submitting = true;
+            EnableWindow(GetDlgItem(h, IDC_PROMPT_OK), FALSE);
+            std::wstring serr = st->app ? st->app->submitListWrite(st->target, u8to16(r.value())) : L"内部错误";
+            EnableWindow(GetDlgItem(h, IDC_PROMPT_OK), TRUE);
+            st->submitting = false;
+            if (!serr.empty()) { *st->err = serr; if (g_modal) g_modal->closed = true; DestroyWindow(h); return 0; }
             *st->inout = u8to16(r.value());
             if (g_modal) { g_modal->result = true; g_modal->closed = true; }
             DestroyWindow(h);
@@ -428,8 +452,8 @@ static LRESULT CALLBACK PromptProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     return DefWindowProcW(h, m, w, l);
 }
 
-bool showPrompt(HWND parent, int dpi, const wchar_t* caption, const wchar_t* label,
-                std::wstring& inout, std::wstring& errOut) {
+bool showPrompt(App* app, HWND parent, int dpi, const wchar_t* caption, const wchar_t* label,
+                std::wstring& inout, std::wstring& errOut, const FormTarget& target) {
     static bool reg = false;
     WNDCLASSW wc{};
     wc.lpfnWndProc = PromptProc; wc.hInstance = GetModuleHandleW(nullptr);
@@ -438,7 +462,7 @@ bool showPrompt(HWND parent, int dpi, const wchar_t* caption, const wchar_t* lab
     wc.lpszClassName = L"EdgeTasksPrompt";
     if (!reg) { RegisterClassW(&wc); reg = true; }
     Modal md;
-    PromptState st{ &inout, &errOut, App::self };
+    PromptState st{ &inout, &errOut, app, target, false };
     g_ps = &st;
     int W = 320, HH = 120;
     RECT rc{ 0, 0, MulDiv(W, dpi, 96), MulDiv(HH, dpi, 96) };

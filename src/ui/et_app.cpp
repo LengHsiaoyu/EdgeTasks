@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstdio>
+#include <memory>
 
 #pragma comment(lib, "comctl32.lib")
 
@@ -207,16 +208,84 @@ bool App::init(HINSTANCE hi, const std::wstring& cmdLine) {
     positionPanel();
     positionStrip();
     rebuildRows();
+    // 数据库串行工作线程 (规格 §5): 此后 Store 仅在 worker 线程访问
+    db.start(&store, &ids, panel);
     ShowWindow(panel, SW_SHOWNORMAL);
     UpdateWindow(panel);
     SetFocus(listBox);
     return true;
 }
 
+void App::postFire(DbCmd fn) { db.post(std::move(fn)); }
+
+void App::applyCommitted(const DbSnapshot& s) {
+    snap = s;
+    activeListId = resolveActiveList(snap, snap.pref("activeListId"));
+    privacy = snap.pref("privacy") == "1";
+    rebuildRows();
+}
+
+bool App::waitReq(uint64_t reqId, DWORD ms, DbDone& out) {
+    // 泵消息直到 reqId 的结果到达 (drainResults 会拦截等待中的 id)
+    DWORD deadline = GetTickCount() + ms;
+    waitingId_ = reqId; waitingHit_ = false;
+    for (;;) {
+        MSG m;
+        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+            if (m.message == WM_QUIT) { waitingId_ = 0; PostQuitMessage((int)m.wParam); return false; }
+            if (m.message == WM_APP_DB) { drainResults(); continue; }
+            if (m.hwnd == panel && (m.message == WM_KEYDOWN || m.message == WM_SYSKEYDOWN)) {
+                // 表单等待期间屏蔽面板快捷键, 防重入
+                continue;
+            }
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+        if (waitingHit_) { out = std::move(waitDone_); waitingHit_ = false; waitingId_ = 0; return true; }
+        if ((LONG)(GetTickCount() - deadline) >= 0) { waitingId_ = 0; return false; }
+        MsgWaitForMultipleObjects(0, nullptr, FALSE, 15, QS_ALLINPUT);
+    }
+}
+
+void App::drainResults() {
+    DbDone d;
+    while (db.drainOne(d)) {
+        if (d.reqId == waitingId_) { dbLog("drain HIT waiting req=%llu", (unsigned long long)d.reqId); waitDone_ = std::move(d); waitingHit_ = true; continue; }
+        dbLog("drain apply req=%llu ok=%d", (unsigned long long)d.reqId, (int)d.out.snap.ok());
+        uiRevision = d.revision;
+        if (!d.out.snap.ok()) {
+            const Error& e = d.out.snap.error();
+            if (e.code == kNeedConfirm) {
+                wchar_t q[160];
+                if (d.out.note == "complete")
+                    swprintf(q, 160, L"该任务还有 %hs 个未完成步骤，将一并完成。继续？", e.message.c_str());
+                else
+                    swprintf(q, 160, L"重开将同时重开 %hs 个已完成步骤。继续？", e.message.c_str());
+                if (MessageBoxW(panel, q, L"拾边清单", MB_OKCANCEL | MB_ICONQUESTION) == IDOK) {
+                    std::string tid = e.field; int64_t exp = d.revision;
+                    bool target = (d.out.note == "complete");
+                    postFire([tid, target, exp, ids = &ids, clk = &clock](Store& st, int64_t) -> CmdOutcome {
+                        (void)exp;
+                        Services svc(st, *ids, *clk);
+                        int impact = 0; std::string note = target ? "complete" : "reopen";
+                        auto r = svc.setCompleted(tid, target, true, impact);
+                        return CmdOutcome(std::move(r), note);
+                    });
+                }
+            } else {
+                showError(e);
+            }
+            continue;
+        }
+        applyCommitted(*d.out.snap);
+    }
+}
+
 int App::runMessageLoop() {
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) {
         if (msg.message == WM_APP_REOPEN) { expand(); continue; }
+        if (msg.message == WM_APP_DB) { drainResults(); continue; }
         // 快捷键统一处理: 焦点可能在面板本身或列表框子窗口
         if ((msg.hwnd == panel || msg.hwnd == listBox) &&
             (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN)) {
@@ -241,9 +310,19 @@ int App::runMessageLoop() {
 }
 
 void App::shutdown() {
-    saveWindowPrefs();
-    tray.unregister();
+    // 退出协议 (规格 §5): 停止新写入 -> 等队列完成 -> 关库 -> 清托盘
+    DWORD deadline = GetTickCount() + 3000;
+    while (!db.idle() && (LONG)(GetTickCount() - deadline) < 0) {
+        MSG m;
+        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); }
+        drainResults();
+        Sleep(5);
+    }
+    db.stop();
+    // worker 已 join, 主线程独占 Store: 落盘窗口偏好
+    writePrefsDirect();
     store.close();
+    tray.unregister();
     instance.release();
     if (fTitle) { DeleteObject(fTitle); DeleteObject(fBody); DeleteObject(fMeta); DeleteObject(fGlyph); fTitle = nullptr; }
     CoUninitialize();
@@ -312,20 +391,15 @@ void App::rebuildRows() {
 }
 
 void App::refresh() {
-    auto s = store.loadSnapshot();
-    if (s.ok()) snap = std::move(s.value());
+    // UI 只读本地已提交快照; 需要重载时通过 worker 命令取回
     activeListId = resolveActiveList(snap, snap.pref("activeListId"));
     privacy = snap.pref("privacy") == "1";
     rebuildRows();
 }
 
 bool App::apply(const Result<DbSnapshot>& r, const char* what) {
-    if (r.ok()) {
-        snap = r.value();
-        activeListId = resolveActiveList(snap, snap.pref("activeListId"));
-        rebuildRows();
-        return true;
-    }
+    // 保留给同步路径 (init); worker 结果走 drainResults
+    if (r.ok()) { applyCommitted(*r); return true; }
     if (r.error().code != kNeedConfirm) showError(r.error());
     (void)what;
     return false;
@@ -362,15 +436,30 @@ void App::positionStrip() {
 }
 
 void App::saveWindowPrefs() {
-    char buf[32];
-    std::snprintf(buf, sizeof buf, "%.4f", stripRatio);
+    // 非退出路径: 作为 worker 命令异步落盘
+    double ratio = stripRatio; int wd = panelWDip, hd = panelHDip;
+    bool top = stripTopmost, priv = privacy;
+    postFire([ratio, wd, hd, top, priv](Store& st, int64_t) -> CmdOutcome {
+        char buf[32]; std::snprintf(buf, sizeof buf, "%.4f", ratio);
+        st.setPref("strip.ratio", buf);
+        st.setPref("window.widthDip", std::to_string(wd));
+        st.setPref("window.heightDip", std::to_string(hd));
+        st.setPref("strip.topmost", top ? "1" : "0");
+        st.setPref("privacy", priv ? "1" : "0");
+        st.setPref("window.side", "right");
+        return CmdOutcome(st.loadSnapshot());
+    });
+}
+
+void App::writePrefsDirect() {
+    // 仅在 worker join 后调用 (退出路径)
+    char buf[32]; std::snprintf(buf, sizeof buf, "%.4f", stripRatio);
     store.setPref("strip.ratio", buf);
     store.setPref("window.widthDip", std::to_string(panelWDip));
     store.setPref("window.heightDip", std::to_string(panelHDip));
     store.setPref("strip.topmost", stripTopmost ? "1" : "0");
     store.setPref("privacy", privacy ? "1" : "0");
     store.setPref("window.side", "right");
-    store.setPref("window.yRatio", std::to_string((int)stripRatio * 10000));
 }
 
 static void fillRectC(HDC dc, RECT rc, COLORREF c) {
@@ -701,19 +790,67 @@ void App::toggleRowAt(int idx) {
     const TaskRow* t = snap.findTask(row.id);
     if (!t) return;
     bool target = !t->done();
-    int impact = 0;
-    auto r = services.setCompleted(t->id, target, false, impact);
-    if (!r.ok() && r.error().code == kNeedConfirm) {
-        wchar_t q[128];
-        if (target)
-            swprintf(q, 128, L"该任务还有 %s 个未完成步骤，将一并完成。继续？", r.error().message.c_str());
-        else
-            swprintf(q, 128, L"重开将同时重开 %s 个已完成步骤。继续？", r.error().message.c_str());
-        if (MessageBoxW(panel, q, L"拾边清单", MB_OKCANCEL | MB_ICONQUESTION) != IDOK)
-            return;
-        r = services.setCompleted(t->id, target, true, impact);
-    }
-    apply(r, "setCompleted");
+    std::string tid = t->id;
+    // 提交给 worker: 需要确认时返回 kNeedConfirm, drainResults 弹确认框后重放
+    postFire([tid, target, ids = &ids, clk = &clock](Store& st, int64_t) -> CmdOutcome {
+        Services svc(st, *ids, *clk);
+        int impact = 0;
+        auto r = svc.setCompleted(tid, target, false, impact);
+        if (!r.ok() && r.error().code == kNeedConfirm) {
+            Error e = r.error();
+            e.field = tid;   // 携带 taskId 供确认后重放
+            return CmdOutcome(Result<DbSnapshot>(e), target ? "complete" : "reopen");
+        }
+        return CmdOutcome(std::move(r), target ? "complete" : "reopen");
+    });
+}
+
+std::wstring App::submitWrite(const FormTarget& target, const Services::TaskForm& form) {
+    struct Payload {
+        FormTarget t; Services::TaskForm f;
+        IdGenerator* ids; IClock* clk;
+    };
+    auto sp = std::make_shared<Payload>();
+    sp->t = target; sp->f = form; sp->ids = &ids; sp->clk = &clock;
+    uint64_t req = db.post([sp](Store& st, int64_t) -> CmdOutcome {
+        Services svc(st, *sp->ids, *sp->clk);
+        if (sp->t.edit) {
+            auto r = svc.editTask(sp->t.taskId, sp->f);
+            return CmdOutcome(std::move(r));
+        }
+        std::string nid;
+        auto r = svc.addTask(sp->t.listId, sp->t.parentId, sp->f, nid);
+        return CmdOutcome(std::move(r), nid);
+    });
+    dbLog("submitWrite posted req=%llu", (unsigned long long)req);
+    DbDone d;
+    if (!waitReq(req, 10000, d)) { dbLog("submitWrite TIMEOUT req=%llu", (unsigned long long)req); return L"保存超时，请检查磁盘/占用后重试"; }
+    uiRevision = d.revision;
+    if (d.out.snap.ok()) { applyCommitted(*d.out.snap); return std::wstring(); }
+    return u8to16(d.out.snap.error().message);
+}
+
+std::wstring App::submitListWrite(const FormTarget& target, const std::wstring& nameW) {
+    struct P { FormTarget t; std::string name8; IdGenerator* ids; IClock* clk; };
+    auto sp = std::make_shared<P>();
+    sp->t = target; sp->name8 = u16to8(nameW); sp->ids = &ids; sp->clk = &clock;
+    uint64_t req = db.post([sp](Store& st, int64_t) -> CmdOutcome {
+        Services svc(st, *sp->ids, *sp->clk);
+        if (sp->t.listOp == FormTarget::CreateList) {
+            auto r = svc.createList(sp->name8);
+            return CmdOutcome(std::move(r));
+        }
+        if (sp->t.listOp == FormTarget::RenameList) {
+            auto r = svc.renameList(sp->t.listIdForOp, sp->name8);
+            return CmdOutcome(std::move(r));
+        }
+        return CmdOutcome(st.loadSnapshot());
+    });
+    DbDone d;
+    if (!waitReq(req, 10000, d)) return L"操作超时";
+    uiRevision = d.revision;
+    if (d.out.snap.ok()) { applyCommitted(*d.out.snap); return std::wstring(); }
+    return u8to16(d.out.snap.error().message);
 }
 
 void App::editTaskAt(int idx) {
@@ -722,40 +859,26 @@ void App::editTaskAt(int idx) {
     if (!t) return;
     Services::TaskForm init{ t->title, t->notes, t->priority, t->dueAt, t->remindBeforeMin };
     bool isRoot = t->isRoot();
-    auto out = showTaskForm(panel, dpi, L"编辑任务", &init, isRoot, isRoot);
+    FormTarget ft; ft.edit = true; ft.taskId = t->id; ft.listId = t->listId; ft.allowAddStep = isRoot;
+    auto out = showTaskForm(this, panel, dpi, L"编辑任务", &init, ft);
     if (out.addStep) {
         Services::TaskForm sf;
-        auto o2 = showTaskForm(panel, dpi, L"添加子任务", &sf, false, false);
-        if (o2.saved) {
-            std::string nid;
-            auto r2 = services.addTask(t->listId, t->id, o2.values, nid);
-            apply(r2, "addStep");
-        }
-        return;
+        FormTarget st2; st2.edit = false; st2.listId = t->listId; st2.parentId = t->id;
+        showTaskForm(this, panel, dpi, L"添加子任务", &sf, st2);
     }
-    if (!out.saved) return;
-    auto r = services.editTask(t->id, out.values);
-    apply(r, "edit");
 }
 
 void App::newTask(std::optional<std::string> parentId) {
     Services::TaskForm f;
-    auto out = showTaskForm(panel, dpi, parentId ? L"添加子任务" : L"新建任务", &f, !parentId, false);
-    if (!out.saved) return;
-    std::string nid;
-    auto r = services.addTask(activeListId, parentId, out.values, nid);
-    apply(r, "addTask");
+    FormTarget ft; ft.edit = false; ft.listId = activeListId; ft.parentId = parentId;
+    showTaskForm(this, panel, dpi, parentId ? L"添加子任务" : L"新建任务", &f, ft);
 }
 
 void App::newList() {
-    std::wstring name;
-    std::wstring err;
-    if (!showPrompt(panel, dpi, L"新建清单", L"清单名称 (1-30 字)", name, err)) {
-        if (!err.empty()) MessageBoxW(panel, err.c_str(), L"拾边清单", MB_OK | MB_ICONWARNING);
-        return;
-    }
-    auto r = services.createList(u16to8(name));
-    apply(r, "createList");
+    std::wstring name; std::wstring err;
+    FormTarget ft; ft.listOp = FormTarget::CreateList;
+    showPrompt(this, panel, dpi, L"新建清单", L"清单名称 (1-30 字)", name, err, ft);
+    if (!err.empty()) MessageBoxW(panel, err.c_str(), L"拾边清单", MB_OK | MB_ICONWARNING);
 }
 
 void App::renameActiveList() {
@@ -763,26 +886,30 @@ void App::renameActiveList() {
     if (!l) return;
     std::wstring name = u8to16(l->name);
     std::wstring err;
-    if (!showPrompt(panel, dpi, L"重命名清单", L"新名称 (1-30 字)", name, err)) {
-        if (!err.empty()) MessageBoxW(panel, err.c_str(), L"拾边清单", MB_OK | MB_ICONWARNING);
-        return;
-    }
-    auto r = services.renameList(l->id, u16to8(name));
-    apply(r, "renameList");
+    FormTarget ft; ft.listOp = FormTarget::RenameList; ft.listIdForOp = l->id;
+    showPrompt(this, panel, dpi, L"重命名清单", L"新名称 (1-30 字)", name, err, ft);
+    if (!err.empty()) MessageBoxW(panel, err.c_str(), L"拾边清单", MB_OK | MB_ICONWARNING);
+}
+
+void App::selectListAsync(std::string listId) {
+    postFire([listId, ids = &ids, clk = &clock](Store& st, int64_t) -> CmdOutcome {
+        Services svc(st, *ids, *clk);
+        return CmdOutcome(svc.selectList(listId));
+    });
 }
 
 void App::showListMenu(POINT pt) {
     HMENU menu = CreatePopupMenu();
-    std::vector<std::string> ids;
+    std::vector<std::string> ids2;
     for (auto& l : snap.lists) {
         if (!l.active()) continue;
-        ids.push_back(l.id);
+        ids2.push_back(l.id);
     }
-    std::stable_sort(ids.begin(), ids.end(), [&](const std::string& a, const std::string& b) {
+    std::stable_sort(ids2.begin(), ids2.end(), [&](const std::string& a, const std::string& b) {
         const ListRow* la = snap.findList(a), *lb = snap.findList(b);
         return la->position < lb->position; });
     int cmd = 0;
-    for (auto& id : ids) {
+    for (auto& id : ids2) {
         const ListRow* l = snap.findList(id);
         std::wstring n = u8to16(l->name);
         InsertMenuW(menu, cmd, MF_BYPOSITION | MF_STRING |
@@ -795,10 +922,9 @@ void App::showListMenu(POINT pt) {
     int sel = (int)TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY,
                                   pt.x, pt.y, 0, panel, nullptr);
     DestroyMenu(menu);
-    if (sel >= 1000 && sel - 1000 < (int)ids.size()) {
-        auto r = services.selectList(ids[(size_t)(sel - 1000)]);
-        apply(r, "selectList");
-    } else if (sel == 2001) newList();
+    if (sel >= 1000 && sel - 1000 < (int)ids2.size())
+        selectListAsync(ids2[(size_t)(sel - 1000)]);
+    else if (sel == 2001) newList();
 }
 
 void App::showMainMenu(POINT pt) {
@@ -816,7 +942,7 @@ void App::showMainMenu(POINT pt) {
     case 3001: renameActiveList(); break;
     case 3002: {
         privacy = !privacy;
-        store.setPref("privacy", privacy ? "1" : "0");
+        saveWindowPrefs();
         InvalidateRect(strip, nullptr, TRUE);
     } break;
     case 3003: {
@@ -829,8 +955,7 @@ void App::showMainMenu(POINT pt) {
 
 void App::doExit(bool) {
     exiting = true;
-    saveWindowPrefs();
-    DestroyWindow(panel);
+    DestroyWindow(panel);   // shutdown() 负责排空与落盘
 }
 
 void App::onTray(LPARAM lp) {
@@ -851,6 +976,9 @@ void App::onTray(LPARAM lp) {
 
 LRESULT App::onPanel(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
+    case WM_APP_DB:
+        drainResults();
+        return 0;
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC dc = BeginPaint(h, &ps);
