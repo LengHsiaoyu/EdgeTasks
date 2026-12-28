@@ -1,10 +1,11 @@
 # EdgeTasks 开发交接
 
-- **当前里程碑与源码版本**: M0 完成 + M1 代码全部实现并经 GUI 实测；程序版本 0.1.0，数据库 user_version=1，交换格式 formatVersion=1（尚未实现导入导出，属 M3）。源码位置 `/home/lxy/code/TaskTool/EdgeTasks/`（git 提交见仓库）。
+- **当前里程碑与源码版本**: M0+M1 完成并经 GUI 实测；**M2 完成**（worker 线程改造 + 排序/搜索/回收站/撤销/清单管理/移动/快捷键，GUI 冒烟通过）；程序版本 0.1.0，数据库 user_version=1，交换格式 formatVersion=1（尚未实现导入导出，属 M3）。源码位置 `/home/lxy/code/TaskTool/EdgeTasks/`（git 提交见仓库）。
 - **完成范围及未实现功能**:
   - 已完成: 工程骨架与分层（EtCore/EtStorage/GUI，依赖方向 ui→application→domain→storage）、Debug/Release 双配置可复现构建、CTest（域+存储）、稳定 UUID、版本化 SQLite、`--data-dir` 隔离、单实例（互斥体+目录锁+IPC 唤回）、面板/小条/托盘、清单新建/改名/切换/溢出入口、两层任务、右侧勾选、父子半选/自动完成/重开确认、手动序号、优先级/日期/备注、活动 ID 持久化、重启恢复、中文全链路（UTF-16 边界 + UTF-8 持久化 + NFC）。
-  - 未实现（按规格属 M2–M5）: 拖动排序、归档、删除/回收站、批量撤销、搜索、priority/due 自动排序的 UI 入口（域层算法已实现并有测试）、完整导入导出与冲突预览、提醒调度、主题/多屏矩阵、登录启动。未实现按钮一律未做成可点装饰（排序标签为只读文本）。
-- **工具链、依赖版本和生成物路径**: 见 `docs/BUILD.md` 与 `third_party/LOCK.md`。Zig 0.17.1 交叉（本机无 MSVC，保留 MSVC 构建路径）；SQLite 3.50.4 静态内联。产物: `out/win/EdgeTasks.exe`（Release，PE32+ GUI x64，SHA-256 `432577b4507094ce6dcde4fbbfd52ccfee7933090fcd02b257803c7655380a55`）、`out/win-debug/EdgeTasks.exe`（SHA-256 `4c522160d55c723cff349bebdcea745721a982b3cb3ff8a46aade631fcb972dc`）。
+  - M2 已实现（提交 02eb919/4043682）: DB 串行工作线程（§5，DbWorker+WM_APP_DB+表单提交等待/失败保留输入+退出排空落盘）、三种排序 UI（排序标签点击弹菜单，按清单持久化）、Ctrl+F 临时标题搜索（小条不受影响，Esc 先退搜索）、任务删除→回收站对话框（恢复/彻底删除/双击恢复，同批 deletedAt 避让+5s 内 Ctrl+Z 精确撤销）、⋯主菜单管理清单窗口（上移/下移/归档/取消归档/删除空清单/新建）、跨清单移动（行右键"移动到…"）、Delete 键删除、Alt+↑/↓ 同级微调、重启持久化验证。
+  - 未实现（按规格属 M3–M5）: 拖动排序（M2 用 Alt+↑/↓ 替代，规格允许键盘微调）、完整导入导出与冲突预览、提醒调度、主题/多屏矩阵、登录启动、日备份轮换。
+- **工具链、依赖版本和生成物路径**: 见 `docs/BUILD.md` 与 `third_party/LOCK.md`。Zig 0.17.1 交叉（本机无 MSVC，保留 MSVC 构建路径）；SQLite 3.50.4 静态内联。产物: `out/win/EdgeTasks.exe`（Release，PE32+ GUI x64，SHA-256 `7112abffba1b5641…`（M2 版；提交时以 `sha256sum out/win/EdgeTasks.exe` 为准））、`out/win-debug/EdgeTasks.exe`（SHA-256 `4c522160d55c723cff349bebdcea745721a982b3cb3ff8a46aade631fcb972dc`）。
 - **从工程根目录执行的构建、运行和复测命令**: 见 `docs/BUILD.md`"Zig 交叉构建"与"运行与隔离数据目录"两节。
 - **测试数据目录及隔离方法**: 域测试无磁盘无窗口；存储测试每例 `temp_directory_path()/edgetasks-test-<随机>-<序号>` 独立空目录、结束即删；GUI 演示用 `%TEMP%\拾边清单 演示 测试`（中文+空格路径）与 `%TEMP%\edge-demo-ascii`；单实例标识按数据目录哈希隔离。正式目录 `%LOCALAPPDATA%\EdgeTasks` 全程未被测试写入。
 - **数据库版本、交换格式版本、是否触发迁移**: v1 建库一次事务完成（建表+application_id=0x45544731+收件箱+activeListId）；实测 `PRAGMA application_id`=1163151153、`user_version`=1、`foreign_key_check` 空、`integrity_check` ok。**未触发迁移**（测试内注册的模拟 1→2 迁移链属 M3，未进正式 EXE）。
@@ -28,15 +29,16 @@
 ## 风险与下一轮
 
 - **已知限制与可复现步骤**:
-  1. 数据库写入在 UI 线程同步执行（规格 §5 要求串行工作线程+WM_APP 通知）。单写者小库下功能等价，1000 任务规模未压测。复现: 任意写操作观察无卡顿但理论上有 UI 阻塞风险。
+  1. ~~数据库写入在 UI 线程同步执行~~ **已解决（M2）**: Store 由 `DbWorker` 串行线程独占；UI 经 `postFire`/`submitWrite+waitReq` 消息泵等待（表单提交中禁用保存按钮、失败保留输入）；退出协议=排空→join→主线程落盘偏好→关库。GUI 冒烟: 表单提交 5ms 返回、Ctrl+Z 撤销、回收站恢复、退出后 preferences 完整。1000 任务规模仍未压测。诊断: 设环境变量 `ET_DEBUG_LOG=<路径>` 可得 worker 全链路日志。
   2. 夏令时"重复时刻"取第一次偏移（规格要求显示偏移供确认）；"不存在时刻"已按规格拒绝并提示重选。
   3. 面板无投影/圆角由 SetWindowRgn 实现，DWM 阴影属 M4。
   4. **已修复关键 bug**: 列表框子类 `ListProc` 原用 `DefWindowProcW` 而非 `DefSubclassProc`，导致所有 `LB_*` 消息绕过列表框窗口过程、条目无法插入（表现为待办计数对但列表区空白）。改为 `DefSubclassProc` 后行渲染/勾选/双击编辑全部正常。复现（修复前）: 建任务后列表区不显示行。
 - **当前数据如何备份与恢复**: M1 无自动快照（属 M3/M4 的 §9）。手工备份=关闭程序后复制 `tasks.db`；恢复=放回原数据目录。数据库为明文 SQLite，可用任意 sqlite3 工具只读检查。
-- **下一轮优先完成的三件事**:
-  1. 补测 S08 的 150%/200% 缩放矩阵与托盘失效找回（需人工改系统缩放/重启 Explorer），以及 S04 真人输入法候选 Enter 场景。
-  2. 装 MSVC 后按 BUILD.md"MSVC 构建"复现一次，`dumpbin /DEPENDENTS` 留档，对齐规格 §2.1 与 §12 发布门槛。
-  3. 引入 DB 串行工作线程（§5 线程模型）+ 撤销记录表结构预位，为 M2 铺路。
+- **下一轮优先完成的事**:
+  1. M3: 导入导出（formatVersion=1 JSON、冲突预览、sqlite3_backup 迁移链框架）。
+  2. 补测 S08 的 150%/200% 缩放矩阵与托盘失效找回（需人工改系统缩放/重启 Explorer），以及 S04 真人输入法候选 Enter 场景。
+  3. MSVC 兼容性验证（用户决定推迟到 M5）。
+  3. ~~引入 DB 串行工作线程~~ 已完成（M2）。
 - **与实现规格不同之处及原因**:
   1. 工具链: Zig 交叉替代 MSVC（本机无 VS 且禁止自动装系统级软件）；CMake 保留 MSVC 路径未偏离源码结构。
   2. NFC: utf8proc 不可达，改为 unicodedata 生成表+1235 向量交叉验证（LOCK.md 有记录）。
