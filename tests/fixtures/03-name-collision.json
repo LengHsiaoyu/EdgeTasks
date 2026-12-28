@@ -1,0 +1,31 @@
+{
+  "format": "EdgeTasks",
+  "formatVersion": 1,
+  "exportedAt": 1798416000000,
+  "lists": [
+    {
+      "id": "00000005-1000-4000-8000-000000000001",
+      "name": "实验室",
+      "position": 0,
+      "sortMode": "manual",
+      "archivedAt": null
+    }
+  ],
+  "tasks": [
+    {
+      "id": "0000006e-1000-4000-8000-000000000001",
+      "listId": "00000005-1000-4000-8000-000000000001",
+      "parentId": null,
+      "title": "另一份独立任务",
+      "notes": "",
+      "position": 0,
+      "priority": 1,
+      "dueAt": null,
+      "remindBeforeMin": null,
+      "completedAt": null,
+      "deletedAt": null,
+      "createdAt": 1798243200000,
+      "updatedAt": 1798415999000
+    }
+  ]
+}

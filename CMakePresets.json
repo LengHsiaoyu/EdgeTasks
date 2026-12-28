@@ -1,0 +1,28 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "win-release-zig",
+      "displayName": "Windows x64 Release (zig cross)",
+      "generator": "Ninja",
+      "binaryDir": "out/win",
+      "toolchainFile": "cmake/toolchain-zig-x64-windows.cmake",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "BUILD_TESTING": "ON" }
+    },
+    {
+      "name": "win-debug-zig",
+      "displayName": "Windows x64 Debug (zig cross)",
+      "generator": "Ninja",
+      "binaryDir": "out/win-debug",
+      "toolchainFile": "cmake/toolchain-zig-x64-windows.cmake",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "BUILD_TESTING": "ON" }
+    },
+    {
+      "name": "linux-native",
+      "displayName": "Linux native (domain/storage tests)",
+      "generator": "Ninja",
+      "binaryDir": "out/linux",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "BUILD_TESTING": "ON" }
+    }
+  ]
+}

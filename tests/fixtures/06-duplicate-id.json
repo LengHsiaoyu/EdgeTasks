@@ -1,0 +1,135 @@
+{
+  "format": "EdgeTasks",
+  "formatVersion": 1,
+  "exportedAt": 1798416000000,
+  "lists": [
+    {
+      "id": "00000001-1000-4000-8000-000000000001",
+      "name": "实验室",
+      "position": 0,
+      "sortMode": "manual",
+      "archivedAt": null
+    },
+    {
+      "id": "00000002-1000-4000-8000-000000000001",
+      "name": "课程",
+      "position": 1,
+      "sortMode": "due",
+      "archivedAt": null
+    },
+    {
+      "id": "00000003-1000-4000-8000-000000000001",
+      "name": "已结课",
+      "position": 2,
+      "sortMode": "priority",
+      "archivedAt": 1798415995000
+    }
+  ],
+  "tasks": [
+    {
+      "id": "00000065-1000-4000-8000-000000000001",
+      "listId": "00000001-1000-4000-8000-000000000001",
+      "parentId": null,
+      "title": "提交实验报告",
+      "notes": "表格、图注与中文路径\n第二行：α / β",
+      "position": 0,
+      "priority": 2,
+      "dueAt": 1798452000000,
+      "remindBeforeMin": 30,
+      "completedAt": null,
+      "deletedAt": null,
+      "createdAt": 1798243200000,
+      "updatedAt": 1798415999000
+    },
+    {
+      "id": "00000066-1000-4000-8000-000000000001",
+      "listId": "00000001-1000-4000-8000-000000000001",
+      "parentId": "00000065-1000-4000-8000-000000000001",
+      "title": "整理实验数据",
+      "notes": "",
+      "position": 0,
+      "priority": 1,
+      "dueAt": null,
+      "remindBeforeMin": null,
+      "completedAt": 1798415950000,
+      "deletedAt": null,
+      "createdAt": 1798243200000,
+      "updatedAt": 1798415999000
+    },
+    {
+      "id": "00000067-1000-4000-8000-000000000001",
+      "listId": "00000001-1000-4000-8000-000000000001",
+      "parentId": "00000065-1000-4000-8000-000000000001",
+      "title": "补齐结论和图注",
+      "notes": "",
+      "position": 1,
+      "priority": 1,
+      "dueAt": 1798448400000,
+      "remindBeforeMin": 10,
+      "completedAt": null,
+      "deletedAt": null,
+      "createdAt": 1798243200000,
+      "updatedAt": 1798415999000
+    },
+    {
+      "id": "00000066-1000-4000-8000-000000000001",
+      "listId": "00000001-1000-4000-8000-000000000001",
+      "parentId": null,
+      "title": "准备组会幻灯片",
+      "notes": "",
+      "position": 1,
+      "priority": 1,
+      "dueAt": 1798502400000,
+      "remindBeforeMin": null,
+      "completedAt": null,
+      "deletedAt": null,
+      "createdAt": 1798243200000,
+      "updatedAt": 1798415999000
+    },
+    {
+      "id": "00000069-1000-4000-8000-000000000001",
+      "listId": "00000002-1000-4000-8000-000000000001",
+      "parentId": null,
+      "title": "借阅教材",
+      "notes": "",
+      "position": 0,
+      "priority": 1,
+      "dueAt": null,
+      "remindBeforeMin": null,
+      "completedAt": 1798415991000,
+      "deletedAt": null,
+      "createdAt": 1798243200000,
+      "updatedAt": 1798415999000
+    },
+    {
+      "id": "0000006a-1000-4000-8000-000000000001",
+      "listId": "00000002-1000-4000-8000-000000000001",
+      "parentId": null,
+      "title": "撤回的草稿",
+      "notes": "",
+      "position": 1,
+      "priority": 1,
+      "dueAt": null,
+      "remindBeforeMin": null,
+      "completedAt": null,
+      "deletedAt": 1798415996000,
+      "createdAt": 1798243200000,
+      "updatedAt": 1798415999000
+    },
+    {
+      "id": "0000006b-1000-4000-8000-000000000001",
+      "listId": "00000003-1000-4000-8000-000000000001",
+      "parentId": null,
+      "title": "旧课笔记",
+      "notes": "",
+      "position": 0,
+      "priority": 1,
+      "dueAt": null,
+      "remindBeforeMin": null,
+      "completedAt": null,
+      "deletedAt": null,
+      "createdAt": 1798243200000,
+      "updatedAt": 1798415999000
+    }
+  ]
+}
