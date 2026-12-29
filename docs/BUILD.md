@@ -48,9 +48,11 @@ cmake --build out/win-debug --parallel
 ctest --test-dir out/win-debug --output-on-failure --no-tests=error
 ```
 
-产物: `out/win/EdgeTasks.exe` (PE32+ GUI x64, 仅依赖系统 DLL, 见 HANDOFF)。
+产物: `out/win/EdgeTasks.exe` (PE32+ GUI x64, 仅依赖系统 DLL, 见 HANDOFF)。默认全量构建同时生成相同内容的 `out/win/EdgeTasks-0.1.7.exe`。版本从 CMake 项目版本生成；发布时可通过 `EDGETASKS_RELEASE_REPO` 指定 [更新仓库](UPDATE_CHANNEL.md)。
 注: zig cc 驱动不透传 `-subsystem`，GUI 子系统由 `tools/pe_set_gui.py`
 在链接后改写 PE 可选头 (console 3 → GUI 2)。
+
+Windows CTest 另含 `win_ui`（隐藏控件和隔离桌面的界面回归）、`win_accent`（调色板与对比度）与 `win_icon`（使用 Windows 图标提取器读取两份 EXE 并验证资源）。这些测试均不启动正式面板，不触碰用户数据库。测试开关为 `EDGETASKS_BUILD_TESTS`（默认 `ON`）。
 
 ## MSVC 构建 (Windows 开发者 PowerShell, 待有 VS 环境后验证)
 

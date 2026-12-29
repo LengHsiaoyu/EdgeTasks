@@ -1,12 +1,13 @@
 #pragma once
 #include <windows.h>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
-#include "../storage/et_store.hpp"
+#include "et_services.hpp"
 
 namespace et {
 
@@ -20,7 +21,8 @@ inline constexpr UINT WM_APP_DB = WM_APP + 21;
 struct CmdOutcome {
     Result<DbSnapshot> snap;
     std::string note;            // 附带数据: 新任务ID / 确认影响数 / 错误码等
-    std::vector<TaskRow> group;  // 撤销缓存: 写前整组状态 (勾选类操作)
+    std::optional<CompletionUndo> undo;  // 仅实际改变完成态并提交后产生
+    bool invalidateUndo = false;        // 成功恢复时，所有在途撤销失效
     CmdOutcome(Result<DbSnapshot> s) : snap(std::move(s)) {}
     CmdOutcome(Result<DbSnapshot> s, std::string n) : snap(std::move(s)), note(std::move(n)) {}
 };
@@ -37,15 +39,21 @@ struct DbDone {
 // 规则: Store 仅在 worker 线程访问; 例外 = start 之前与 stop 之后由原线程同步使用。
 class DbWorker {
 public:
-    DbWorker() = default;
+    using TickSource = ULONGLONG (*)();
+    explicit DbWorker(TickSource ticks = []() { return GetTickCount64(); }) : ticks_(ticks) {}
     ~DbWorker() { stop(); }
     DbWorker(const DbWorker&) = delete;
 
-    bool start(Store* store, IdGenerator* ids, HWND notifyWnd);
+    bool start(Store* store, IdGenerator* ids, HWND notifyWnd, const IClock* cleanupClock = nullptr,
+               std::chrono::milliseconds cleanupInterval = std::chrono::hours(1));
     // 排空队列 -> join -> 之后调用方可安全直接使用 *store。
     void stop();
 
     uint64_t post(DbCmd fn);
+    uint64_t postToggle(std::string id, bool target, const IClock& clock,
+                        std::optional<int64_t> confirmedRevision = std::nullopt);
+    uint64_t postUndo(const IClock& clock);
+    uint64_t postRestore(std::string id, const IClock& clock);
     bool drainOne(DbDone& out);                    // UI 线程
     // UI 线程: 阻塞等待指定请求完成 (用于模态表单保存; 消息泵由调用方循环处理时改用 pump)
     bool wait(uint64_t reqId, DWORD ms, DbDone& out);
@@ -58,6 +66,8 @@ private:
     Store* store_ = nullptr;
     IdGenerator* ids_ = nullptr;
     HWND notify_ = nullptr;
+    const IClock* cleanupClock_ = nullptr;
+    std::chrono::milliseconds cleanupInterval_{};
     std::thread th_;
     bool quit_ = false;
 
@@ -68,6 +78,10 @@ private:
     uint64_t nextId_ = 0;
     uint64_t running_ = 0;   // queued + executing
     int64_t revision_ = 0;
+    // 只在 worker 线程读写，按数据库提交顺序更新，不依赖 UI 回包时机。
+    std::optional<CompletionUndo> undo_;
+    ULONGLONG undoDeadline_ = 0;
+    TickSource ticks_;
 };
 
 }  // namespace et

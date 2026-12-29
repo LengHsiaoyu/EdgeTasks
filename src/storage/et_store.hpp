@@ -37,15 +37,19 @@ public:
 
     // 便捷: upsert 偏好
     Result<void> setPref(const std::string& key, const std::string& value);
+    // 在写事务内保存已提交状态，先核验快照，再进行不可逆操作。
+    Result<void> backupBeforeCleanup();
 
-    // 清单/任务仓储读 (loadSnapshot 的缓存)
+    // 最近一次成功读入或提交的快照，不包含事务内未提交状态。
     const DbSnapshot& cached() const { return cache_; }
     void invalidateCache() { cacheValid_ = false; }
 
 private:
-    Result<DbSnapshot> loadIntoCache();
+    Result<DbSnapshot> readSnapshot();
     bool identifyExisting(std::string& err);   // 只读识别 (9.2 第2步)
-    Result<void> createV1(std::string& err);   // 首建同一事务 (4.2)
+    Result<void> createCurrent(std::string& err);
+    Result<void> migrateV1();
+    Result<void> protectionBackup(const char* reason, int version);
 
     Db db_;
     std::string dbPath_;

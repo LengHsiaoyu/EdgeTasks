@@ -2,6 +2,7 @@
 #include <shellscalingapi.h>
 #include <shlobj.h>
 #include <objbase.h>
+#include <algorithm>
 #include <cwchar>
 
 #pragma comment(lib, "shell32.lib")
@@ -29,6 +30,20 @@ std::string u16to8(const std::wstring& s) {
                              v.data(), n, nullptr, nullptr))
         return {};
     return v;
+}
+
+bool copyText(HWND owner,const std::wstring& text) {
+    auto clip=GlobalAlloc(GMEM_MOVEABLE,(text.size()+1)*sizeof(wchar_t));
+    if (!clip) return false;
+    auto* buffer=static_cast<wchar_t*>(GlobalLock(clip));
+    if (!buffer) { GlobalFree(clip); return false; }
+    std::copy_n(text.c_str(),text.size()+1,buffer);
+    GlobalUnlock(clip);
+    if (!OpenClipboard(owner)) { GlobalFree(clip); return false; }
+    const bool success=EmptyClipboard() && SetClipboardData(CF_UNICODETEXT,clip);
+    CloseClipboard();
+    if (!success) GlobalFree(clip);
+    return success;
 }
 
 int64_t WinClock::nowMs() const {
@@ -228,7 +243,8 @@ void Tray::setTip(const wchar_t* tip) {
 // ---- 时区换算 ----
 bool localDateTimeToUtcMs(const SYSTEMTIME& stIn, bool hasTime, int64_t& outMs, std::string& errUtf8) {
     SYSTEMTIME st = stIn;
-    if (!hasTime) { st.wHour = 23; st.wMinute = 59; st.wSecond = 0; st.wMilliseconds = 0; }
+    // 旧默认 23:59；只填日期时现在取当天开始。
+    if (!hasTime) { st.wHour = 0; st.wMinute = 0; st.wSecond = 0; st.wMilliseconds = 0; }
     SYSTEMTIME stUtc;
     if (!TzSpecificLocalTimeToSystemTime(nullptr, &st, &stUtc)) {
         errUtf8 = "该时间在本地时区中不存在（夏令时跳变），请重选";

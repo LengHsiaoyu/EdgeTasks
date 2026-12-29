@@ -9,7 +9,7 @@ namespace et {
 
 // 应用数据库标识 (规格 4.2): 'ETG1'
 inline constexpr int64_t kAppId = 0x45544731;
-inline constexpr int kDbVersion = 1;
+inline constexpr int kDbVersion = 2;
 
 inline constexpr int kNameMin = 1, kNameMax = 30;        // 清单名 (Unicode 标量)
 inline constexpr int kTitleMin = 1, kTitleMax = 120;     // 任务标题
@@ -37,7 +37,9 @@ struct ListRow {
     int32_t position = 0;
     SortMode sortMode = SortMode::Manual;
     std::optional<int64_t> archivedAt;
-    bool active() const { return !archivedAt.has_value(); }
+    std::optional<int64_t> deletedAt;
+    bool removed() const { return deletedAt.has_value(); }
+    bool active() const { return !archivedAt && !removed(); }
 };
 
 struct TaskRow {
@@ -47,13 +49,14 @@ struct TaskRow {
     std::string title;
     std::string notes;
     int32_t position = 0;
-    int priority = 1;   // 2高 1普通 0低
+    int priority = 1;   // 2高 1中 0低（旧称普通）
     std::optional<int64_t> dueAt;
     std::optional<int> remindBeforeMin;
     std::optional<int64_t> completedAt;
     std::optional<int64_t> deletedAt;
     int64_t createdAt = 0;
     int64_t updatedAt = 0;
+    bool operator==(const TaskRow&) const = default;
     bool isRoot() const { return !parentId.has_value(); }
     bool done() const { return completedAt.has_value(); }
     bool removed() const { return deletedAt.has_value(); }

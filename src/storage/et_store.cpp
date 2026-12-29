@@ -20,13 +20,14 @@ static std::filesystem::path u8tofs(const std::string& u8) { return std::filesys
 namespace et {
 
 // 规格 4.2 参考结构, 一次建表
-static const char* kSchemaV1 = R"SQL(
+static const char* kSchema = R"SQL(
 CREATE TABLE lists (
   id TEXT PRIMARY KEY NOT NULL,
   name TEXT NOT NULL UNIQUE CHECK(length(name) BETWEEN 1 AND 30),
   position INTEGER NOT NULL CHECK(position BETWEEN 0 AND 2147483647),
   sort_mode TEXT NOT NULL CHECK(sort_mode IN ('manual','priority','due')),
-  archived_at INTEGER
+  archived_at INTEGER,
+  deleted_at INTEGER CHECK(deleted_at BETWEEN 0 AND 253402300799999)
 );
 CREATE TABLE tasks (
   id TEXT PRIMARY KEY NOT NULL,
@@ -93,9 +94,9 @@ Result<OpenMode> Store::open(const std::string& dataDirUtf8, IdGenerator& ids, F
         db_.exec("PRAGMA journal_mode=DELETE", e2);
         db_.exec("PRAGMA synchronous=FULL", e2);
         std::string ce;
-        auto cr = createV1(ce);
+        auto cr = createCurrent(ce);
         if (!cr.ok()) { db_.close(); return cr.error(); }
-        auto snap = loadIntoCache();
+        auto snap = loadSnapshot();
         if (!snap.ok()) { db_.close(); return mkErr(ErrKind::Corrupt, "db.fresh", "新建库读取失败"); }
         return OpenMode::CreatedFresh;
     }
@@ -119,7 +120,15 @@ Result<OpenMode> Store::open(const std::string& dataDirUtf8, IdGenerator& ids, F
     auto fk = db_.queryOneInt("PRAGMA foreign_keys");
     if (!fk || *fk != 1) { db_.close(); return mkErr(ErrKind::Io, "db.fk", "外键开关验证失败"); }
     db_.exec("PRAGMA busy_timeout=5000", e2);
-    auto snap = loadIntoCache();
+    const auto version = db_.queryOneInt("PRAGMA user_version");
+    if (version == 1) {
+        auto migrated = migrateV1();
+        if (!migrated.ok()) { db_.close(); return migrated.error(); }
+    } else if (version != kDbVersion) {
+        db_.close();
+        return mkErr(ErrKind::Corrupt, "db.version", "数据库版本已变化");
+    }
+    auto snap = loadSnapshot();
     if (!snap.ok()) { db_.close(); return snap.error(); }
     return OpenMode::OpenedExisting;
 }
@@ -140,7 +149,7 @@ bool Store::identifyExisting(std::string& err) {
     auto ver = db_.queryOneInt("PRAGMA user_version");
     if (!ver) { err = "无法读取数据库版本"; return false; }
     if (*ver > kDbVersion) { err = "数据库版本 " + std::to_string(*ver) + " 高于本程序支持的版本 " + std::to_string(kDbVersion) + "，请升级程序"; return false; }
-    if (*ver < kDbVersion) { err = "数据库版本 " + std::to_string(*ver) + " 需要迁移，本原型未携带迁移链"; return false; }
+    if (*ver < 1) { err = "不支持的数据库版本 " + std::to_string(*ver); return false; }
     // 4. 基础结构
     auto has = [&](const char* t) {
         Stmt st;
@@ -156,18 +165,93 @@ bool Store::identifyExisting(std::string& err) {
     return true;
 }
 
-Result<void> Store::createV1(std::string& errOut) {
-    // 建表、写标识、插入收件箱和活动 ID、user_version=1 —— 同一事务 (规格 4.2)
+Result<void> Store::protectionBackup(const char* reason, int version) {
+    auto failure = [] { return mkErr(ErrKind::BackupFailed, "db.protectionBackup", "无法创建或验证保护备份；操作已取消"); };
+    if (sqlite3_get_autocommit(db_.raw())) return failure();
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const auto folder = u8tofs(dbPath_).parent_path() / "Backups";
+    fs::create_directories(folder, ec);
+    if (ec) return failure();
+    unsigned char random[16];
+    sqlite3_randomness(sizeof(random), random);
+    std::string name(reason);
+    name += '-';
+    for (auto byte : random) {
+        constexpr char hex[] = "0123456789abcdef";
+        name += hex[byte >> 4];
+        name += hex[byte & 15];
+    }
+    const auto scratch = folder / (name + ".pending");
+    if (!fs::create_directory(scratch, ec)) return failure();
+    struct Scratch {
+        fs::path path;
+        ~Scratch() { std::error_code ignored; fs::remove_all(path, ignored); }
+    } cleanup{scratch};
+    const auto copy = scratch / "copy.db";
+    auto utf8 = copy.u8string();
+    const std::string path(utf8.begin(), utf8.end());
+    std::string e;
+    {
+        // 写连接持有 BEGIN IMMEDIATE；另一只读连接可复制同一提交版本。
+        Db source, destination;
+        if (!source.open(dbPath_, SQLITE_OPEN_READONLY, e) ||
+            !destination.open(path, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, e)) return failure();
+        auto* backup = sqlite3_backup_init(destination.raw(), "main", source.raw(), "main");
+        if (!backup) return failure();
+        const auto step = sqlite3_backup_step(backup, -1);
+        const auto finish = sqlite3_backup_finish(backup);
+        if (step != SQLITE_DONE || finish != SQLITE_OK) return failure();
+    }
+    {
+        Db check;
+        if (!check.open(path, SQLITE_OPEN_READONLY, e) ||
+            check.queryOneInt("PRAGMA application_id") != kAppId ||
+            check.queryOneInt("PRAGMA user_version") != version ||
+            check.queryOneText("PRAGMA integrity_check") != "ok") return failure();
+        Stmt fk;
+        if (!fk.prepare(check, "PRAGMA foreign_key_check") || fk.step(e) || !e.empty()) return failure();
+    }
+    const auto target = folder / (name + ".db");
+    if (fs::exists(target, ec) || ec) return failure();
+    fs::rename(copy, target, ec);
+    return ec ? Result<void>{failure()} : okResult();
+}
+
+Result<void> Store::backupBeforeCleanup() { return protectionBackup("recycle", kDbVersion); }
+
+Result<void> Store::migrateV1() {
+    std::string e;
+    if (!db_.exec("BEGIN IMMEDIATE", e)) return mapSqlite(sqlite3_extended_errcode(db_.raw()), e);
+    auto rollback = [&](Error error) -> Result<void> { std::string ignored; db_.exec("ROLLBACK", ignored); return error; };
+    if (db_.queryOneInt("PRAGMA user_version") != 1)
+        return rollback(mkErr(ErrKind::Corrupt, "db.version", "数据库版本已变化"));
+    auto backup = protectionBackup("before-v2", 1);
+    if (!backup.ok()) return rollback(backup.error());
+    if (!db_.exec("ALTER TABLE lists ADD COLUMN deleted_at INTEGER "
+                  "CHECK(deleted_at BETWEEN 0 AND 253402300799999); PRAGMA user_version=2", e))
+        return rollback(mapSqlite(sqlite3_extended_errcode(db_.raw()), e));
+    auto snapshot = readSnapshot();
+    if (!snapshot.ok()) return rollback(snapshot.error());
+    if (!db_.exec("COMMIT", e)) return rollback(mapSqlite(sqlite3_extended_errcode(db_.raw()), e));
+    return okResult();
+}
+
+Result<void> Store::createCurrent(std::string& errOut) {
+    // 建表、写标识、插入收件箱和活动 ID、设置版本 —— 同一事务 (4.2)
     std::string err;
     if (!db_.exec("BEGIN IMMEDIATE", err)) { errOut = err; return mapSqlite(SQLITE_BUSY, err); }
     char* msg = nullptr;
-    if (sqlite3_exec(db_.raw(), kSchemaV1, nullptr, nullptr, &msg) != SQLITE_OK) {
+    if (sqlite3_exec(db_.raw(), kSchema, nullptr, nullptr, &msg) != SQLITE_OK) {
         errOut = msg ? msg : "schema error"; sqlite3_free(msg);
         db_.exec("ROLLBACK", err);
         return mkErr(ErrKind::Io, "db.schema", "建表失败: " + errOut);
     }
-    db_.exec("PRAGMA application_id=0x45544731", err);   // 'ETG1' (规格 4.2)
-    db_.exec("PRAGMA user_version=1", err);
+    if (!db_.exec("PRAGMA application_id=0x45544731; PRAGMA user_version=2", err)) {
+        auto error = mapSqlite(sqlite3_extended_errcode(db_.raw()), err);
+        db_.exec("ROLLBACK", err);
+        return error;
+    }
     // 首次启动创建可改名收件箱, 不灌示例数据
     Stmt insL;
     insL.prepare(db_, "INSERT INTO lists(id,name,position,sort_mode) VALUES(?,?,0,'manual')");
@@ -199,10 +283,16 @@ Stmt Store::prepare(const char* sqlUtf8) {
     return st;
 }
 
-Result<DbSnapshot> Store::loadIntoCache() {
+Result<DbSnapshot> Store::readSnapshot() {
+    // 查询失败不能当作结果集结束，否则可能提交不完整的快照。
+    auto readError = [&] {
+        return mapSqlite(sqlite3_extended_errcode(db_.raw()), Db::lastErr(db_.raw()));
+    };
     DbSnapshot s;
     {
-        Stmt st = prepare("SELECT id,name,position,sort_mode,archived_at FROM lists");
+        Stmt st;
+        if (!st.prepare(db_, "SELECT id,name,position,sort_mode,archived_at,deleted_at FROM lists"))
+            return readError();
         std::string e;
         while (st.step(e)) {
             ListRow l;
@@ -213,12 +303,16 @@ Result<DbSnapshot> Store::loadIntoCache() {
             if (!sm) return mkErr(ErrKind::Corrupt, "db.sortmode", "清单排序模式非法: " + std::string(st.colText(3)));
             l.sortMode = *sm;
             l.archivedAt = st.colInt64Opt(4);
+            l.deletedAt = st.colInt64Opt(5);
             s.lists.push_back(std::move(l));
         }
+        if (!e.empty()) return readError();
     }
     {
-        Stmt st = prepare("SELECT id,list_id,parent_id,title,notes,position,priority,due_at,"
-                          "remind_before_min,completed_at,deleted_at,created_at,updated_at FROM tasks");
+        Stmt st;
+        if (!st.prepare(db_, "SELECT id,list_id,parent_id,title,notes,position,priority,due_at,"
+                             "remind_before_min,completed_at,deleted_at,created_at,updated_at FROM tasks"))
+            return readError();
         std::string e;
         while (st.step(e)) {
             TaskRow t;
@@ -237,12 +331,15 @@ Result<DbSnapshot> Store::loadIntoCache() {
             t.updatedAt = st.colInt64(12);
             s.tasks.push_back(std::move(t));
         }
+        if (!e.empty()) return readError();
     }
     {
-        Stmt st = prepare("SELECT key,value FROM preferences");
+        Stmt st;
+        if (!st.prepare(db_, "SELECT key,value FROM preferences")) return readError();
         std::string e2;
         while (st.step(e2))
             s.prefs.emplace_back(st.colText(0), st.colText(1));
+        if (!e2.empty()) return readError();
     }
     // 域完整性复核 (规格 4.2: 数据库外键单独无法覆盖这些约束)
     if (s.lists.empty())
@@ -279,14 +376,18 @@ Result<DbSnapshot> Store::loadIntoCache() {
     if (auto r = checkCompletionConsistency(s); !r.ok()) return r.error();
     if (auto r = checkPositionUniqueInCollections(s); !r.ok()) return r.error();
 
-    cache_ = std::move(s);
-    cacheValid_ = true;
-    return cache_;
+    return s;
 }
 
 Result<DbSnapshot> Store::loadSnapshot() {
     if (!db_.isOpen()) return mkErr(ErrKind::Io, "db.closed", "数据库未打开");
-    return loadIntoCache();
+    auto snap = readSnapshot();
+    // 事务内仍能读到本次写入，但不再像原先一样提前更新缓存。
+    if (snap.ok() && sqlite3_get_autocommit(db_.raw())) {
+        cache_ = *snap;
+        cacheValid_ = true;
+    }
+    return snap;
 }
 
 Result<DbSnapshot> Store::runWrite(const std::function<Result<void>(Store&)>& body) {
@@ -303,14 +404,10 @@ Result<DbSnapshot> Store::runWrite(const std::function<Result<void>(Store&)>& bo
         return r.error();
     }
     // 事务内重读并复核域约束, 再提交
-    DbSnapshot fresh;
-    {
-        auto load = loadIntoCache();  // 同一连接, 读到的即事务内状态
-        if (!load.ok()) {
-            std::string e2; db_.exec("ROLLBACK", e2);
-            return load;
-        }
-        fresh = *load;
+    auto fresh = readSnapshot();  // 同一连接，可读取事务内状态，但不写缓存
+    if (!fresh.ok()) {
+        std::string e2; db_.exec("ROLLBACK", e2);
+        return fresh;
     }
     if (fi_ && fi_->failBeforeCommit(nextWriteSeq())) {
         std::string e2;
@@ -320,14 +417,15 @@ Result<DbSnapshot> Store::runWrite(const std::function<Result<void>(Store&)>& bo
                      rb ? "按故障注入要求在提交前失败并回滚" : ("回滚失败: " + e2));
     }
     if (!db_.exec("COMMIT", err)) {
+        // 先保存提交错误码；ROLLBACK 会覆盖连接上的最后错误状态。
+        int rc = sqlite3_extended_errcode(db_.raw());
         std::string e2;
         db_.exec("ROLLBACK", e2);
-        int rc = sqlite3_extended_errcode(db_.raw());
         return mapSqlite(rc, err);
     }
     cacheValid_ = true;
-    cache_ = std::move(fresh);
-    return cache_;
+    cache_ = *fresh;
+    return fresh;
 }
 
 Result<void> Store::setPref(const std::string& key, const std::string& value) {

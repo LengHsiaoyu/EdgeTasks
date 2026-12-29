@@ -1,8 +1,20 @@
 #pragma once
+#include "et_markdown.hpp"
 #include "../storage/et_store.hpp"
 #include <string>
 
 namespace et {
+
+inline constexpr int kDefaultTrashRetentionDays = 30;
+inline constexpr int kMaxTrashRetentionDays = 36500;
+int trashRetentionDays(const DbSnapshot& snapshot);
+
+struct CompletionUndo {
+    std::string rootId;
+    std::vector<TaskRow> before, after;  // 按 ID 排序，包含单独放入回收站的步骤
+
+    bool matches(const DbSnapshot& snap) const;
+};
 
 // 事务用例层。每个方法 = 一次 runWrite, 返回提交后的新快照。
 class Services {
@@ -27,10 +39,12 @@ public:
     Result<DbSnapshot> addTask(std::string_view listId, std::optional<std::string> parentId,
                                const TaskForm& form, std::string& outNewId);
     Result<DbSnapshot> editTask(std::string_view taskId, const TaskForm& form);
+    // 将解析后的主任务和步骤一次性追加到活动清单；有日期时调用方须先填入 dueAt。
+    Result<DbSnapshot> importMarkdownTasks(std::string_view listId, const std::vector<MarkdownTask>& tasks);
 
     // 勾选/取消。target=true 勾选。root 且有未完成步骤时需 confirmed=true, 否则返回影响数于 message。
     Result<DbSnapshot> setCompleted(std::string_view taskId, bool target, bool confirmed,
-                                    int& outImpact);
+                                    int& outImpact, CompletionUndo* undo = nullptr);
 
     // 把已完成的根任务重开回原手动位置: M1 中重开只是清完成时间, 位置不变 (规格 8 演示)。
     Result<DbSnapshot> reopenDoneRoot(std::string_view taskId);
@@ -48,12 +62,17 @@ public:
     Result<DbSnapshot> nudgeTask(std::string_view taskId, int dir);
     // 归档/取消归档; 活动清单数不得变 0; 当前清单消失时切到排序第一活动清单
     Result<DbSnapshot> archiveList(std::string_view listId, bool archive);
-    // 删除清单: 仅允许数据库中无任何任务行的清单
-    Result<DbSnapshot> deleteList(std::string_view listId, bool confirmed, int& outImpact);
+    // 确认后将清单整体移入回收站；若提供确认时的行数，事务内重新核对。
+    Result<DbSnapshot> deleteList(std::string_view listId, bool confirmed, int& outImpact,
+                                  std::optional<int> confirmedImpact = std::nullopt);
+    Result<DbSnapshot> restoreList(std::string_view listId);
+    Result<DbSnapshot> purgeList(std::string_view listId);
+    Result<DbSnapshot> setTrashRetentionDays(int days);  // 0 = 永久保留；保存并清理已到期的数据
+    Result<std::optional<DbSnapshot>> cleanupTrash();    // 无到期项不写入、不生成备份
     // 清单重排: 与相邻位置交换
     Result<DbSnapshot> reorderList(std::string_view listId, int dir);
-    // 撤销勾选: 恢复缓存的整组状态; 组内任何行 updated_at 已变化则拒绝
-    Result<DbSnapshot> undoToggle(const std::vector<TaskRow>& group);
+    // undoToggle(group) 旧接口只接收前态，无法识别后续编辑；现需校验完整提交后状态。
+    Result<DbSnapshot> undoToggle(const CompletionUndo& undo);
 
     // 偏好写入 (窗口位置等)
     Result<DbSnapshot> setPrefNow(std::string_view key, std::string_view value);

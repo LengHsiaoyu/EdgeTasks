@@ -4,8 +4,10 @@
 #include "../application/et_services.hpp"
 #include "../application/et_worker.hpp"
 #include "../platform/et_platform.hpp"
+#include "et_skin.hpp"
 #include <vector>
 #include <string>
+#include <unordered_set>
 
 namespace et {
 
@@ -17,10 +19,14 @@ struct FormOutcome {
     bool addStep = false;   // 请求为当前根添加子任务
 };
 
-// 解析期限文本: 空->true+0; 非法->false+err
-bool parseDueText(const std::wstring& text, int64_t& outMs, std::wstring& err);
+// 空白表示无期限；Unix 时间戳 0 是一个合法时刻。
+bool parseDueText(const std::wstring& text, std::optional<int64_t>& outMs, std::wstring& err);
 // 格式化期限为 今天 18:00 / 明天 10:00 / 3月5日 / 2026年3月5日
 std::wstring formatDue(int64_t ms);
+std::wstring formatDueForEdit(int64_t ms);
+std::wstring calendarDueText(const SYSTEMTIME& date, std::wstring_view time);
+bool showDueCalendar(HWND owner, HWND field, int dpi, bool dark, std::optional<int64_t>& due);
+int rowIndexAt(HWND list, POINT clientPoint);
 
 // 任务写入描述 (表单提交用)
 struct FormTarget {
@@ -73,41 +79,59 @@ public:
     int64_t uiRevision = 0;
 
     // ---- M2 状态 ----
-    std::wstring search;              // 临时标题搜索 (不持久化, 小条不受影响)
+    std::string searchFold;            // 临时标题搜索 (不持久化, 小条不受影响)
     bool searchActive = false;
     HWND searchBox = nullptr;
-    std::vector<TaskRow> undoGroup;   // 勾选撤销缓存 (5s)
-    DWORD undoDeadline = 0;
+    // std::vector<TaskRow> undoGroup;  // 旧 UI 缓存移至 worker，避免回包延迟。
+    // DWORD undoDeadline = 0;        // 旧 32 位计时改用 64 位单调时钟。
 
     // ---- 状态 ----
     bool collapsed = false;
     bool showDone = false;
     bool trayOk = false;
     bool exiting = false;
+    ThemeMode themeMode = ThemeMode::System;
+    CloseMode closeMode = CloseMode::Ask;
+    bool darkTheme = false;
     // worker 请求等待 (表单同步)
     uint64_t waitingId_ = 0;
     bool waitingHit_ = false;
+    bool draining_ = false;
     DbDone waitDone_;
-    int dpi = 96;
+    int dpi = 96;  // Layout DPI follows the display; window size is independent.
+    int monitorDpi = 96;
+    EdgeResize panelResize, stripResize;
+    int stripWDip=168,stripHDip=48;
     int panelXDip = 12, panelYDip = 48, panelWDip = 360, panelHDip = 520;
     double stripRatio = 0.09;
     bool stripTopmost = true;
     Tray tray;
     SingleInstance instance;
     HWND tip = nullptr;
-    HFONT fTitle = nullptr, fBody = nullptr, fMeta = nullptr, fGlyph = nullptr;
+    HFONT fTitle = nullptr, fBody = nullptr, fMeta = nullptr, fGlyph = nullptr, fHeading = nullptr;
     UINT taskbarCreatedMsg = 0;
 
     // ---- 行模型 ----
-    struct Row { int kind; std::string id; };   // 0=根, 1=步骤, 2=完成根
+    struct Row { int kind; std::string id; bool hasSteps = false; bool expanded = false; }; // 0=根, 1=步骤, 2=完成根
     std::vector<Row> rows;
-    int selRow = -1;
+    // std::unordered_set<std::string> foldedRoots; // 旧版默认展开。
+    std::unordered_set<std::string> expandedRoots;
+    enum class RowPart { Body, Disclosure, Complete, Edit, AddStep, Delete };
+    struct RowPointer {
+        int index = -1;
+        RowPart part = RowPart::Body;
+        bool operator==(const RowPointer&) const = default;
+    };
+    RowPointer rowHover;
+    RowPart pressedRowPart = RowPart::Body;
+    std::string pressedRowId;
 
     // ---- 命中区 ----
-    struct Zone { RECT px; int id; };
+    struct Zone { RECT px; int id; std::string listId{}; };
     std::vector<Zone> zones;
+    POINT panelHover{-1, -1};
     static constexpr int Z_MIN = 1, Z_CLOSE = 2, Z_MENU = 3, Z_ADDLIST = 4,
-                         Z_MORE = 5, Z_ADDTASK = 6, Z_DONE = 7, Z_SORT = 8;
+                         Z_MORE = 5, Z_ADDTASK = 6, Z_DONE = 7, Z_SORT = 8, Z_LIST = 9, Z_SEARCH = 10;
 
     // ---- 操作 ----
     void refresh();
@@ -123,11 +147,14 @@ public:
     void positionStrip();
     void positionPanel();
     void toggleRowAt(int idx);
+    bool toggleStepsAt(int idx, std::optional<bool> open = {});
     void editTaskAt(int idx);
     void newTask(std::optional<std::string> parentId);
     void newList();
     void renameActiveList();
     void selectListAsync(std::string listId);
+    void cycleLists(int direction);
+    void setSearchActive(bool enabled);
     // M2
     void sortMenu(POINT pt);
     void taskMenuAt(int rowIdx, POINT pt);
@@ -138,10 +165,23 @@ public:
     void nudge(int dir);
     void trashDialog();
     void manageLists();
+    void importMarkdownDialog();
+    void feedbackDialog();
+    void aboutDialog();
     bool searchHit(const std::string& title8) const;
     void setSearchText(const std::wstring& w);
-    void showListMenu(POINT ptScreen);
+    // void showListMenu(POINT ptScreen);  // 旧的标签溢出菜单。
+    void showListDropdown();
     void showMainMenu(POINT ptScreen);
+    void loadAppearancePrefs();
+    void setTheme(ThemeMode mode);
+    void setAccentPalette(AccentPalette palette);
+    void setAccentPreference(std::string key);
+    // 逐项配色不再由应用写入。
+    void refreshTheme();
+    void requestClose();
+    void setCloseMode(CloseMode mode);
+    void hideToTray();
     void doExit(bool fromTray);
     void saveWindowPrefs();
     void writePrefsDirect();
@@ -158,10 +198,16 @@ public:
     LRESULT onPanel(HWND h, UINT m, WPARAM w, LPARAM l);
     LRESULT onStrip(HWND h, UINT m, WPARAM w, LPARAM l);
     void drawPanel(HDC dc, const RECT& cl);
+    void drawStrip(HDC dc, const RECT& cl);
+    RECT panelListRect(const RECT& cl) const;
+    void layoutPanelChildren(const RECT& cl);
     void drawRow(LPDRAWITEMSTRUCT dis);
     int rowHeightPx(const Row& r) const;
-    void hitZoneClick(int id);
+    void hitZoneClick(Zone zone);
     void ensureFonts();
+    void releaseFonts();
+    bool handleEdgeResize(HWND h,UINT message,WPARAM w,LPARAM l,bool stripWindow);
+    void refreshUiScale();
 };
 
 }  // namespace et

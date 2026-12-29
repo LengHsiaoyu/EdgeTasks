@@ -1,7 +1,9 @@
 #include "et_services.hpp"
 #include "../domain/et_rules.hpp"
 #include <algorithm>
+#include <charconv>
 #include <set>
+#include <unordered_set>
 
 namespace et {
 
@@ -9,23 +11,68 @@ static Error err(ErrKind k, const char* code, std::string msg, std::string field
     return Error{k, code, std::move(msg), std::move(field)};
 }
 
-// 事务内取当前数据 (简单: 直接走 Store 缓存重读)
+// 事务内从同一连接重读；未提交数据不写入 Store 缓存。
 static Result<DbSnapshot> current(Store& s) { return s.loadSnapshot(); }
 
-static int32_t nextPosition(const DbSnapshot& snap, const std::string& listId,
-                            const std::string* parentId) {
+static bool inRemovedList(const DbSnapshot& snap, const TaskRow& task) {
+    const auto* list = snap.findList(task.listId);
+    return list && list->removed();
+}
+
+static Error listDeleted() { return err(ErrKind::Validation, "list.deleted", "清单已在回收站"); }
+
+static constexpr auto kTrashRetentionPref = "trash.retentionDays";
+
+int trashRetentionDays(const DbSnapshot& snapshot) {
+    const auto raw = snapshot.pref(kTrashRetentionPref, std::to_string(kDefaultTrashRetentionDays));
+    int days = 0;
+    const auto parsed = std::from_chars(raw.data(), raw.data() + raw.size(), days);
+    if (parsed.ec != std::errc{} || parsed.ptr != raw.data() + raw.size() ||
+        days < 0 || days > kMaxTrashRetentionDays) return 0;
+    return days;
+}
+
+template <typename Row, typename Matches>
+static Result<int32_t> appendPosition(Store& s, const std::vector<Row>& rows,
+                                      Matches matches, const char* updateSql) {
     int32_t mx = -1;
-    for (auto& t : snap.tasks) {
-        if (t.listId != listId) continue;
-        bool same = parentId ? (t.parentId && *t.parentId == *parentId) : !t.parentId;
-        if (same && t.position > mx) mx = t.position;
+    for (const auto& row : rows)
+        if (matches(row)) mx = std::max(mx, row.position);
+    if (mx < kPosMax) return mx + 1;   // 允许间隙; 空集合从 0 开始
+
+    // 原先直接 max+1 会溢出；按旧序号压紧整个集合（含隐藏记录）。
+    std::vector<const Row*> ordered;
+    for (const auto& row : rows)
+        if (matches(row)) ordered.push_back(&row);
+    if (ordered.size() > static_cast<size_t>(kPosMax))
+        return err(ErrKind::Validation, "pos.full", "没有可用的排序序号", "position");
+    std::sort(ordered.begin(), ordered.end(), [](const Row* a, const Row* b) {
+        return a->position < b->position;
+    });
+    Stmt st = s.prepare(updateSql);
+    int32_t pos = 0;
+    for (const Row* row : ordered) {
+        if (row->position != pos) {
+            std::string e;
+            if (!st.bindInt(1, pos) || !st.bindText(2, row->id) || !st.exec(e))
+                return err(ErrKind::Io, "pos.compact", "整理排序序号失败: " + e);
+            st.reset();
+        }
+        ++pos;
     }
-    return mx + 1;   // 允许间隙; 空集合从 0 开始
+    return pos;
+}
+
+static Result<int32_t> appendTaskPosition(Store& s, const DbSnapshot& snap, std::string_view listId,
+                                         const std::optional<std::string>& parentId) {
+    return appendPosition(s, snap.tasks, [&](const TaskRow& t) {
+        return t.listId == listId && t.parentId == parentId;
+    }, "UPDATE tasks SET position=? WHERE id=?");
 }
 
 static Result<void> checkForm(const Services::TaskForm& f) {
     if (f.priority < 0 || f.priority > 2)
-        return err(ErrKind::Validation, "priority.range", "优先级只能是高/普通/低", "priority");
+        return err(ErrKind::Validation, "priority.range", "优先级只能是高/中/低", "priority");
     if (f.dueAt && !isValidTime(*f.dueAt))
         return err(ErrKind::Validation, "due.range", "期限超出允许范围", "dueAt");
     if (!f.dueAt && f.remindBeforeMin)
@@ -45,11 +92,12 @@ Result<DbSnapshot> Services::createList(std::string_view rawName) {
         auto snap = current(s);
         if (!snap.ok()) return snap.error();
         if (auto r = checkNameUnique(*snap, name, id); !r.ok()) return r;
-        int32_t pos = 0;
-        for (auto& l : snap->lists) pos = std::max(pos, l.position + 1);
+        auto pos = appendPosition(s, snap->lists, [](const ListRow&) { return true; },
+                                  "UPDATE lists SET position=? WHERE id=?");
+        if (!pos.ok()) return pos.error();
         std::string e;
         Stmt st = s.prepare("INSERT INTO lists(id,name,position,sort_mode) VALUES(?,?,?,'manual')");
-        st.bindText(1, id); st.bindText(2, name); st.bindInt(3, pos);
+        st.bindText(1, id); st.bindText(2, name); st.bindInt(3, *pos);
         if (!st.exec(e)) return err(ErrKind::Io, "list.insert", "创建清单失败: " + e);
         // 新建即选中 (规格 5: 首次创建立即选中; 交互上后续新建同样切换)
         if (auto r = s.setPref("activeListId", id); !r.ok()) return r;
@@ -66,6 +114,7 @@ Result<DbSnapshot> Services::renameList(std::string_view listId, std::string_vie
         if (!snap.ok()) return snap.error();
         const ListRow* l = snap->findList(listId);
         if (!l) return err(ErrKind::NotFound, "list.missing", "清单不存在", "name");
+        if (l->removed()) return listDeleted();
         if (auto r = checkNameUnique(*snap, name, l->id); !r.ok()) return r;
         std::string e;
         Stmt st = s.prepare("UPDATE lists SET name=? WHERE id=?");
@@ -115,7 +164,8 @@ Result<DbSnapshot> Services::addTask(std::string_view listId, std::optional<std:
             if (p->removed()) return err(ErrKind::Validation, "task.parentDeleted", "父任务在回收站中");
             parentCheck = p->id;
         }
-        int32_t pos = nextPosition(*snap, std::string(listId), parentId ? &parentCheck : nullptr);
+        auto pos = appendTaskPosition(s, *snap, listId, parentId);
+        if (!pos.ok()) return pos.error();
         std::string e;
         Stmt st = s.prepare("INSERT INTO tasks(id,list_id,parent_id,title,notes,position,priority,"
                             "due_at,remind_before_min,created_at,updated_at) "
@@ -123,7 +173,7 @@ Result<DbSnapshot> Services::addTask(std::string_view listId, std::optional<std:
         st.bindText(1, id); st.bindText(2, std::string(listId));
         if (parentId) st.bindText(3, parentCheck); else st.bindNull(3);
         st.bindText(4, title); st.bindText(5, notes);
-        st.bindInt(6, pos); st.bindInt(7, form.priority);
+        st.bindInt(6, *pos); st.bindInt(7, form.priority);
         if (form.dueAt) st.bindInt64(8, *form.dueAt); else st.bindNull(8);
         if (form.remindBeforeMin) st.bindInt(9, *form.remindBeforeMin); else st.bindNull(9);
         st.bindInt64(10, now); st.bindInt64(11, now);
@@ -158,6 +208,7 @@ Result<DbSnapshot> Services::editTask(std::string_view taskId, const TaskForm& f
         if (!snap.ok()) return snap.error();
         const TaskRow* t = snap->findTask(taskId);
         if (!t) return err(ErrKind::NotFound, "task.missing", "任务不存在");
+        if (inRemovedList(*snap, *t)) return listDeleted();
         std::string e;
         Stmt st = s.prepare("UPDATE tasks SET title=?, notes=?, priority=?, due_at=?, "
                             "remind_before_min=?, updated_at=? WHERE id=?");
@@ -170,38 +221,60 @@ Result<DbSnapshot> Services::editTask(std::string_view taskId, const TaskForm& f
     }));
 }
 
-Result<DbSnapshot> Services::setCompleted(std::string_view taskId, bool target, bool confirmed,
-                                          int& outImpact) {
-    outImpact = 0;
-    int64_t now = clock_.nowMs();
-    // 先在不写库的情况下计算影响 (规格 5: 需要确认时先返回影响数量, 不写库)
-    {
-        auto snapR = store_.loadSnapshot();
-        if (!snapR.ok()) return snapR.error();
-        const DbSnapshot& snap = *snapR;
-        const TaskRow* t = snap.findTask(taskId);
-        if (!t) return err(ErrKind::NotFound, "task.missing", "任务不存在");
-        if (t->removed()) return err(ErrKind::Validation, "task.deleted", "任务在回收站中");
-        if (t->isRoot()) {
-            if (target && !t->done()) {
-                int pend = pendingStepsForRoot(snap, taskId);
-                if (pend > 0 && !confirmed)
-                    return err(ErrKind::Validation, kNeedConfirm, std::to_string(pend));
-                outImpact = pend;
-            }
-            if (!target && t->done()) {
-                int dn = doneStepsForRoot(snap, taskId);
-                if (dn > 0 && !confirmed)
-                    return err(ErrKind::Validation, kNeedConfirm, std::to_string(dn));
-                outImpact = dn;
-            }
-        }
+static bool inTaskGroup(const TaskRow& row, std::string_view rootId) {
+    return row.id == rootId || (row.parentId && *row.parentId == rootId);
+}
+
+static std::vector<TaskRow> taskGroup(const DbSnapshot& snap, std::string_view rootId) {
+    std::vector<TaskRow> group;
+    for (const auto& t : snap.tasks)
+        if (inTaskGroup(t, rootId)) group.push_back(t);
+    std::sort(group.begin(), group.end(), [](const TaskRow& a, const TaskRow& b) { return a.id < b.id; });
+    return group;
+}
+
+bool CompletionUndo::matches(const DbSnapshot& snap) const {
+    auto* root = snap.findTask(rootId);
+    auto* list = root ? snap.findList(root->listId) : nullptr;
+    if (!root || root->removed() || !root->isRoot() || !list || !list->active()) return false;
+    size_t count = 0;
+    for (const auto& t : snap.tasks) {
+        if (!inTaskGroup(t, rootId)) continue;
+        auto it = std::lower_bound(after.begin(), after.end(), t.id,
+                                   [](const TaskRow& row, const std::string& id) { return row.id < id; });
+        if (it == after.end() || *it != t) return false;
+        ++count;
     }
-    return finish(store_.runWrite([&](Store& s) -> Result<void> {
+    return count == after.size();
+}
+
+Result<DbSnapshot> Services::setCompleted(std::string_view taskId, bool target, bool confirmed,
+                                          int& outImpact, CompletionUndo* undo) {
+    outImpact = 0;
+    if (undo) *undo = {};
+    CompletionUndo record;
+    int64_t now = clock_.nowMs();
+    auto result = store_.runWrite([&](Store& s) -> Result<void> {
         auto snap = current(s);
         if (!snap.ok()) return snap.error();
         const TaskRow* t = snap->findTask(taskId);
         if (!t) return err(ErrKind::NotFound, "task.missing", "任务不存在");
+        if (t->removed()) return err(ErrKind::Validation, "task.deleted", "任务在回收站中");
+        const auto* list = snap->findList(t->listId);
+        if (!list || !list->active()) return err(ErrKind::Validation, "list.inactive", "归档清单不能修改任务");
+        // 旧版同态请求仍会写入；重开已待办的父项会误清已完成步骤。
+        if (t->done() == target) return okResult();
+        // 与写入共用事务内快照；需要确认时依然不写入任何行。
+        if (t->isRoot()) {
+            int steps = target ? pendingStepsForRoot(*snap, taskId) : doneStepsForRoot(*snap, taskId);
+            if (steps > 0 && !confirmed)
+                return err(ErrKind::Validation, kNeedConfirm, std::to_string(steps));
+            outImpact = steps;
+        }
+        if (undo) {
+            record.rootId = t->isRoot() ? t->id : *t->parentId;
+            record.before = taskGroup(*snap, record.rootId);
+        }
         std::string e;
         if (!t->isRoot()) {
             // 步骤勾选/重开
@@ -253,10 +326,17 @@ Result<DbSnapshot> Services::setCompleted(std::string_view taskId, bool target, 
             if (!st.exec(e)) return err(ErrKind::Io, "task.reopen", "重开任务失败");
         }
         return okResult();
-    }));
+    });
+    if (result.ok() && undo && !record.before.empty()) {
+        record.after = taskGroup(*result, record.rootId);
+        *undo = std::move(record);
+    }
+    return finish(std::move(result));
 }
 
 Result<DbSnapshot> Services::setPrefNow(std::string_view key, std::string_view value) {
+    if (key == kTrashRetentionPref)
+        return err(ErrKind::Validation, "trash.retention", "请通过回收站设置保留期限");
     std::string k(key), v(value);
     return finish(store_.runWrite([&](Store& s) -> Result<void> {
         return s.setPref(k, v);
@@ -272,6 +352,7 @@ Result<DbSnapshot> Services::setSortMode(std::string_view listId, SortMode mode)
         if (!snap.ok()) return snap.error();
         const ListRow* l = snap->findList(listId);
         if (!l) return err(ErrKind::NotFound, "list.missing", "清单不存在");
+        if (l->removed()) return listDeleted();
         std::string e;
         Stmt st = s.prepare("UPDATE lists SET sort_mode=? WHERE id=?");
         st.bindText(1, sortModeName(mode)); st.bindText(2, std::string(listId));
@@ -303,6 +384,7 @@ Result<DbSnapshot> Services::deleteTask(std::string_view taskId, bool confirmed,
         if (!snapR.ok()) return snapR.error();
         const TaskRow* t = snapR->findTask(taskId);
         if (!t) return err(ErrKind::NotFound, "task.missing", "任务不存在");
+        if (inRemovedList(*snapR, *t)) return listDeleted();
         if (t->removed()) return err(ErrKind::Validation, "task.deleted", "任务已在回收站");
         if (t->isRoot()) {
             int steps = 0;
@@ -318,6 +400,8 @@ Result<DbSnapshot> Services::deleteTask(std::string_view taskId, bool confirmed,
         if (!snap.ok()) return snap.error();
         const TaskRow* t = snap->findTask(taskId);
         if (!t) return err(ErrKind::NotFound, "task.missing", "任务不存在");
+        if (inRemovedList(*snap, *t)) return listDeleted();
+        if (t->removed()) return err(ErrKind::Validation, "task.deleted", "任务已在回收站");
         std::string rid(t->id), rootId = t->isRoot() ? rid : *t->parentId;
         int64_t mark = pickDeleteMark(*snap, rootId, now);
         std::string e;
@@ -363,6 +447,7 @@ Result<DbSnapshot> Services::restoreTask(std::string_view taskId) {
         if (!snap.ok()) return snap.error();
         const TaskRow* t = snap->findTask(taskId);
         if (!t) return err(ErrKind::NotFound, "task.missing", "任务不存在");
+        if (inRemovedList(*snap, *t)) return listDeleted();
         if (!t->removed()) return err(ErrKind::Validation, "task.notDeleted", "任务不在回收站");
         std::string e;
         if (t->isRoot()) {
@@ -379,11 +464,12 @@ Result<DbSnapshot> Services::restoreTask(std::string_view taskId) {
             Stmt st = s.prepare("UPDATE tasks SET deleted_at=NULL, updated_at=? WHERE id=?");
             st.bindInt64(1, now); st.bindText(2, std::string(taskId));
             if (!st.exec(e)) return err(ErrKind::Io, "task.restoreStep", "恢复步骤失败");
-            // 恢复后父完成态一致性: 有未完成有效子项时父不得为完成
-            bool needOpen = !t->done();
-            if (needOpen && p->done()) {
-                Stmt pu = s.prepare("UPDATE tasks SET completed_at=NULL, updated_at=? WHERE id=?");
-                pu.bindInt64(1, now); pu.bindText(2, p->id);
+            // 原先只在恢复未完成步骤时重开父项；恢复后也可能全组完成。
+            bool allDone = t->done() && pendingStepsForRoot(*snap, p->id) == 0;
+            if (allDone != p->done()) {
+                Stmt pu = s.prepare("UPDATE tasks SET completed_at=?, updated_at=? WHERE id=?");
+                if (allDone) pu.bindInt64(1, now); else pu.bindNull(1);
+                pu.bindInt64(2, now); pu.bindText(3, p->id);
                 if (!pu.exec(e)) return err(ErrKind::Io, "task.parentLink", "更新父状态失败");
             }
         }
@@ -397,6 +483,9 @@ Result<DbSnapshot> Services::purgeTask(std::string_view taskId) {
         if (!snap.ok()) return snap.error();
         const TaskRow* t = snap->findTask(taskId);
         if (!t) return err(ErrKind::NotFound, "task.missing", "任务不存在");
+        // 即使 UI 先前显示在回收站，任务也可能已被前一条命令恢复。
+        if (!t->removed()) return err(ErrKind::Validation, "task.notDeleted", "任务不在回收站");
+        if (inRemovedList(*snap, *t)) return listDeleted();
         std::string e;
         if (t->isRoot()) {
             Stmt d1 = s.prepare("DELETE FROM tasks WHERE parent_id=?");
@@ -417,15 +506,17 @@ Result<DbSnapshot> Services::moveTask(std::string_view taskId, std::string_view 
         if (!snap.ok()) return snap.error();
         const TaskRow* t = snap->findTask(taskId);
         if (!t) return err(ErrKind::NotFound, "task.missing", "任务不存在");
+        if (inRemovedList(*snap, *t)) return listDeleted();
         if (!t->isRoot()) return err(ErrKind::Validation, "task.stepMove", "子任务不能单独跨清单移动");
         if (t->removed()) return err(ErrKind::Validation, "task.deleted", "回收站中的任务不能移动");
         const ListRow* tl = snap->findList(targetListId);
         if (!tl) return err(ErrKind::NotFound, "list.missing", "目标清单不存在");
         if (!tl->active()) return err(ErrKind::Validation, "list.inactive", "归档清单不能作为移动目标");
-        int32_t pos = nextPosition(*snap, std::string(targetListId), nullptr);
+        auto pos = appendTaskPosition(s, *snap, targetListId, std::nullopt);
+        if (!pos.ok()) return pos.error();
         std::string e;
         Stmt st = s.prepare("UPDATE tasks SET list_id=?, position=?, updated_at=? WHERE id=?");
-        st.bindText(1, std::string(targetListId)); st.bindInt64(2, pos); st.bindInt64(3, now);
+        st.bindText(1, std::string(targetListId)); st.bindInt(2, *pos); st.bindInt64(3, now);
         st.bindText(4, std::string(taskId));
         if (!st.exec(e)) return err(ErrKind::Io, "task.move", "移动失败");
         // 子项随行: 只改 list_id, 保留各自序号 (规格 7.4)
@@ -445,6 +536,7 @@ Result<DbSnapshot> Services::nudgeTask(std::string_view taskId, int dir) {
         const TaskRow* t = snap->findTask(taskId);
         if (!t || !t->isRoot() || t->removed()) return err(ErrKind::NotFound, "task.missing", "任务不存在");
         const ListRow* l = snap->findList(t->listId);
+        if (l && l->removed()) return listDeleted();
         if (!l || l->sortMode != SortMode::Manual)
             return err(ErrKind::Validation, "sort.auto", "自动排序模式下不能手动调整顺序");
         // 可见未完成根序列 (与 UI 相同口径)
@@ -468,6 +560,17 @@ Result<DbSnapshot> Services::nudgeTask(std::string_view taskId, int dir) {
     }));
 }
 
+static Result<void> switchActiveListAfterRemoval(Store& s, const DbSnapshot& before,
+                                                 std::string_view removedId) {
+    if (before.pref("activeListId") != removedId) return okResult();
+    // 旧版以 INT32_MAX 为哨兵并忽略 setPref 的结果；该序号合法，偏好写入必须原子提交。
+    const ListRow* first = nullptr;
+    for (const auto& l : before.lists)
+        if (l.active() && l.id != removedId && (!first || l.position < first->position)) first = &l;
+    if (!first) return err(ErrKind::Validation, "list.lastActive", "至少保留一个活动清单");
+    return s.setPref("activeListId", first->id);
+}
+
 Result<DbSnapshot> Services::archiveList(std::string_view listId, bool archive) {
     int64_t now = clock_.nowMs();
     return finish(store_.runWrite([&](Store& s) -> Result<void> {
@@ -475,9 +578,10 @@ Result<DbSnapshot> Services::archiveList(std::string_view listId, bool archive) 
         if (!snap.ok()) return snap.error();
         const ListRow* l = snap->findList(listId);
         if (!l) return err(ErrKind::NotFound, "list.missing", "清单不存在");
+        if (l->removed()) return listDeleted();
         int activeCnt = 0;
         for (auto& x : snap->lists) if (x.active()) activeCnt++;
-        if (archive && activeCnt <= 1)
+        if (archive && l->active() && activeCnt <= 1)
             return err(ErrKind::Validation, "list.lastActive", "至少保留一个活动清单");
         std::string e;
         Stmt st = s.prepare("UPDATE lists SET archived_at=? WHERE id=?");
@@ -485,53 +589,164 @@ Result<DbSnapshot> Services::archiveList(std::string_view listId, bool archive) 
         st.bindText(2, std::string(listId));
         if (!st.exec(e)) return err(ErrKind::Io, "list.archive", "归档操作失败");
         // 当前活动清单被归档 -> 切到排序第一的活动清单并持久化
-        std::string cur = snap->pref("activeListId");
-        if (archive && cur == std::string(listId)) {
-            std::string next; int32_t best = INT32_MAX;
-            for (auto& x : snap->lists)
-                if (x.active() && x.id != std::string(listId) && x.position < best) { best = x.position; next = x.id; }
-            if (!next.empty()) s.setPref("activeListId", next);
-        }
+        if (archive) return switchActiveListAfterRemoval(s, *snap, listId);
         return okResult();
     }));
 }
 
-Result<DbSnapshot> Services::deleteList(std::string_view listId, bool confirmed, int& outImpact) {
+Result<DbSnapshot> Services::deleteList(std::string_view listId, bool confirmed, int& outImpact,
+                                       std::optional<int> confirmedImpact) {
     outImpact = 0;
-    {
-        auto snapR = store_.loadSnapshot();
-        if (!snapR.ok()) return snapR.error();
-        const ListRow* l = snapR->findList(listId);
+    const auto check = [&](const DbSnapshot& snap) -> Result<void> {
+        const ListRow* l = snap.findList(listId);
         if (!l) return err(ErrKind::NotFound, "list.missing", "清单不存在");
-        int tasks = 0;
-        for (auto& t : snapR->tasks) if (t.listId == std::string(listId)) tasks++;
-        outImpact = tasks;
-        if (tasks > 0) return err(ErrKind::Validation, "list.notEmpty", "清单中仍有任务，不能删除");
-        int activeCnt = 0;
-        for (auto& x : snapR->lists) if (x.active()) activeCnt++;
-        if (l->active() && activeCnt <= 1)
+        if (l->removed()) return listDeleted();
+        for (const auto& t : snap.tasks) if (t.listId == listId) ++outImpact;
+        if (l->active() && std::none_of(snap.lists.begin(), snap.lists.end(), [&](const ListRow& other) {
+                return other.id != listId && other.active();
+            }))
             return err(ErrKind::Validation, "list.lastActive", "至少保留一个活动清单");
-        if (!confirmed) return err(ErrKind::Validation, kNeedConfirm, "0");
+        return okResult();
+    };
+    if (!confirmed) {
+        // 未确认只读，不开启写事务。
+        auto snap = current(store_);
+        if (!snap.ok()) return snap.error();
+        auto checked = check(*snap);
+        if (!checked.ok()) return checked.error();
+        return err(ErrKind::Validation, kNeedConfirm, std::to_string(outImpact));
     }
     return finish(store_.runWrite([&](Store& s) -> Result<void> {
         auto snap = current(s);
         if (!snap.ok()) return snap.error();
+        auto checked = check(*snap);
+        if (!checked.ok()) return checked;
+        if (confirmedImpact && *confirmedImpact != outImpact)
+            return err(ErrKind::Validation, "list.confirmChanged", "清单内容已变更，请重新确认删除");
         std::string e;
-        int cnt = 0;
-        for (auto& t : snap->tasks) if (t.listId == std::string(listId)) cnt++;
-        if (cnt > 0) return err(ErrKind::Validation, "list.notEmpty", "清单中仍有任务，不能删除");
-        Stmt del = s.prepare("DELETE FROM lists WHERE id=?");
-        del.bindText(1, std::string(listId));
-        if (!del.exec(e)) return err(ErrKind::Io, "list.delete", "删除清单失败");
-        std::string cur = snap->pref("activeListId");
-        if (cur == std::string(listId)) {
-            std::string next; int32_t best = INT32_MAX;
-            for (auto& x : snap->lists)
-                if (x.active() && x.id != std::string(listId) && x.position < best) { best = x.position; next = x.id; }
-            if (!next.empty()) s.setPref("activeListId", next);
-        }
+        const std::string id(listId);
+        // 旧版直接删除清单和任务行；现在保留内容，只有清理时才永久删除。
+        Stmt del = s.prepare("UPDATE lists SET deleted_at=? WHERE id=?");
+        if (!del.bindInt64(1, clock_.nowMs()) || !del.bindText(2, id) || !del.exec(e))
+            return err(ErrKind::Io, "list.delete", "移入回收站失败");
+        return switchActiveListAfterRemoval(s, *snap, listId);
+    }));
+}
+
+Result<DbSnapshot> Services::restoreList(std::string_view listId) {
+    return finish(store_.runWrite([&](Store& s) -> Result<void> {
+        auto snap = current(s);
+        if (!snap.ok()) return snap.error();
+        const auto* list = snap->findList(listId);
+        if (!list || !list->removed())
+            return err(ErrKind::Validation, "list.notDeleted", "清单不在回收站");
+        std::string e;
+        auto st = s.prepare("UPDATE lists SET deleted_at=NULL WHERE id=?");
+        if (!st.bindText(1, std::string(listId)) || !st.exec(e))
+            return err(ErrKind::Io, "list.restore", "恢复清单失败");
         return okResult();
     }));
+}
+
+static Result<void> purgeListRows(Store& s, const std::string& listId) {
+    std::string e;
+    // 父子外键可延迟检查；提醒记录由任务外键级联清理。
+    auto tasks = s.prepare("DELETE FROM tasks WHERE list_id=?");
+    if (!tasks.bindText(1, listId) || !tasks.exec(e))
+        return err(ErrKind::Io, "list.purgeTasks", "清理清单任务失败");
+    auto list = s.prepare("DELETE FROM lists WHERE id=? AND deleted_at IS NOT NULL");
+    if (!list.bindText(1, listId) || !list.exec(e))
+        return err(ErrKind::Io, "list.purge", "永久删除清单失败");
+    return okResult();
+}
+
+Result<DbSnapshot> Services::purgeList(std::string_view listId) {
+    return finish(store_.runWrite([&](Store& s) -> Result<void> {
+        auto snap = current(s);
+        if (!snap.ok()) return snap.error();
+        const auto* list = snap->findList(listId);
+        if (!list || !list->removed())
+            return err(ErrKind::Validation, "list.notDeleted", "清单不在回收站");
+        return purgeListRows(s, list->id);
+    }));
+}
+
+struct TrashCleanup {
+    std::vector<std::string> lists, steps, roots;
+    bool empty() const { return lists.empty() && steps.empty() && roots.empty(); }
+};
+
+static TrashCleanup planTrashCleanup(const DbSnapshot& snap, int days, int64_t now) {
+    TrashCleanup plan;
+    const auto age = static_cast<int64_t>(days) * 86400000;
+    if (!days || !isValidTime(now) || now < age) return plan;
+    const auto cutoff = now - age;
+    auto expired = [cutoff](const std::optional<int64_t>& when) {
+        return when && isValidTime(*when) && *when <= cutoff;
+    };
+    std::unordered_set<std::string_view> removedLists, blockedRoots;
+    for (const auto& l : snap.lists) {
+        if (l.removed()) removedLists.insert(l.id);
+        if (expired(l.deletedAt)) plan.lists.push_back(l.id);
+    }
+    for (const auto& t : snap.tasks) {
+        if (t.isRoot() || removedLists.contains(t.listId)) continue;
+        if (expired(t.deletedAt)) plan.steps.push_back(t.id);
+        else blockedRoots.insert(*t.parentId);
+    }
+    for (const auto& t : snap.tasks)
+        if (t.isRoot() && expired(t.deletedAt) && !removedLists.contains(t.listId) && !blockedRoots.contains(t.id))
+            plan.roots.push_back(t.id);
+    return plan;
+}
+
+static Result<void> applyTrashCleanup(Store& s, const TrashCleanup& plan) {
+    if (plan.empty()) return okResult();
+    auto backup = s.backupBeforeCleanup();
+    if (!backup.ok()) return backup;
+    for (const auto& id : plan.lists) {
+        auto removed = purgeListRows(s, id);
+        if (!removed.ok()) return removed;
+    }
+    auto task = s.prepare("DELETE FROM tasks WHERE id=? AND deleted_at IS NOT NULL");
+    for (const auto* group : {&plan.steps, &plan.roots}) {
+        for (const auto& id : *group) {
+            std::string e;
+            if (!task.bindText(1, id) || !task.exec(e))
+                return err(ErrKind::Io, "trash.cleanup", "自动清理任务失败");
+            task.reset();
+        }
+    }
+    return okResult();
+}
+
+Result<DbSnapshot> Services::setTrashRetentionDays(int days) {
+    if (days < 0 || days > kMaxTrashRetentionDays)
+        return err(ErrKind::Validation, "trash.retention", "保留天数须为 0 至 36500，其中 0 为永久保留");
+    return finish(store_.runWrite([&](Store& s) -> Result<void> {
+        auto snap = current(s);
+        if (!snap.ok()) return snap.error();
+        auto cleaned = applyTrashCleanup(s, planTrashCleanup(*snap, days, clock_.nowMs()));
+        if (!cleaned.ok()) return cleaned;
+        return s.setPref(kTrashRetentionPref, std::to_string(days));
+    }));
+}
+
+Result<std::optional<DbSnapshot>> Services::cleanupTrash() {
+    auto initial = current(store_);
+    if (!initial.ok()) return initial.error();
+    const auto now = clock_.nowMs();
+    if (planTrashCleanup(*initial, trashRetentionDays(*initial), now).empty()) return std::optional<DbSnapshot>{};
+    auto result = finish(store_.runWrite([&](Store& s) -> Result<void> {
+        auto snap = current(s);
+        if (!snap.ok()) return snap.error();
+        auto plan = planTrashCleanup(*snap, trashRetentionDays(*snap), now);
+        if (plan.empty()) return err(ErrKind::Validation, "trash.cleanupEmpty", {});
+        return applyTrashCleanup(s, plan);
+    }));
+    if (result.ok()) return std::optional<DbSnapshot>{std::move(*result)};
+    if (result.error().code == "trash.cleanupEmpty") return std::optional<DbSnapshot>{};
+    return result.error();
 }
 
 Result<DbSnapshot> Services::reorderList(std::string_view listId, int dir) {
@@ -539,7 +754,7 @@ Result<DbSnapshot> Services::reorderList(std::string_view listId, int dir) {
         auto snap = current(s);
         if (!snap.ok()) return snap.error();
         std::vector<const ListRow*> all;
-        for (auto& l : snap->lists) all.push_back(&l);
+        for (auto& l : snap->lists) if (!l.removed()) all.push_back(&l);
         std::stable_sort(all.begin(), all.end(), [](const ListRow* a, const ListRow* b) {
             return a->position < b->position; });
         int idx = -1;
@@ -558,21 +773,23 @@ Result<DbSnapshot> Services::reorderList(std::string_view listId, int dir) {
     }));
 }
 
-Result<DbSnapshot> Services::undoToggle(const std::vector<TaskRow>& group) {
-    if (group.empty()) return err(ErrKind::Validation, "undo.empty", "没有可撤销的操作");
+Result<DbSnapshot> Services::undoToggle(const CompletionUndo& undo) {
+    if (undo.before.empty()) return err(ErrKind::Validation, "undo.empty", "没有可撤销的操作");
     int64_t now = clock_.nowMs();
     return finish(store_.runWrite([&](Store& s) -> Result<void> {
         auto snap = current(s);
         if (!snap.ok()) return snap.error();
         std::string e;
-        // 前置: 组内每行 updated_at 必须仍是操作后的值; 简化为按缓存前态重放,
-        // 校验 = 当前行存在且 (completed/deleted/updated) 属于操作前后合法集合
-        for (auto& g : group) {
-            const TaskRow* cur = snap->findTask(g.id);
-            if (!cur) return err(ErrKind::Validation, "undo.changed", "任务已被修改或删除，撤销失效");
-            if (cur->removed()) return err(ErrKind::Validation, "undo.changed", "任务已被修改或删除，撤销失效");
+        // 旧版只检查行存在且未删除；同毫秒的编辑也必须拒绝。
+        if (undo.before.size() != undo.after.size() || !undo.matches(*snap))
+            return err(ErrKind::Validation, "undo.changed", "任务组已变更，无法撤销");
+        for (size_t i = 0; i < undo.before.size(); ++i) {
+            if (undo.before[i].id != undo.after[i].id)
+                return err(ErrKind::Validation, "undo.changed", "任务组已变更，无法撤销");
         }
-        for (auto& g : group) {
+        for (size_t i = 0; i < undo.before.size(); ++i) {
+            const auto& g = undo.before[i];
+            if (g.completedAt == undo.after[i].completedAt) continue;
             Stmt st = s.prepare("UPDATE tasks SET completed_at=?, updated_at=? WHERE id=?");
             if (g.completedAt) st.bindInt64(1, *g.completedAt); else st.bindNull(1);
             st.bindInt64(2, now); st.bindText(3, g.id);

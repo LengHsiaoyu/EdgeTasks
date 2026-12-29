@@ -18,23 +18,36 @@ void dbLog(const char* fmt, ...) {
     fputc('\n', f); fclose(f);
 }
 
-bool DbWorker::start(Store* store, IdGenerator* ids, HWND notifyWnd) {
+bool DbWorker::start(Store* store, IdGenerator* ids, HWND notifyWnd, const IClock* cleanupClock,
+                     std::chrono::milliseconds cleanupInterval) {
     store_ = store; ids_ = ids; notify_ = notifyWnd;
+    cleanupClock_ = cleanupClock;
+    cleanupInterval_ = cleanupInterval.count() > 0 ? cleanupInterval : std::chrono::hours(1);
     th_ = std::thread(&DbWorker::threadMain, this);
     return th_.joinable();
 }
 
 void DbWorker::threadMain() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    using Timer = std::chrono::steady_clock;
+    auto nextCleanup = Timer::now();
     for (;;) {
         std::pair<uint64_t, DbCmd> item;
+        bool maintenance = false;
         {
             std::unique_lock<std::mutex> lk(mx_);
-            cv_.wait(lk, [&] { return quit_ || !queue_.empty(); });
-            if (queue_.empty()) { if (quit_) break; continue; }
-            item = std::move(queue_.front());
-            queue_.pop_front();
-            // running_ 已在 post() 递增, 此处不再重复
+            const auto ready = [&] { return quit_ || !queue_.empty(); };
+            if (cleanupClock_) cv_.wait_until(lk, nextCleanup, ready);
+            else cv_.wait(lk, ready);
+            if (quit_ && queue_.empty()) break;
+            maintenance = cleanupClock_ && !quit_ && Timer::now() >= nextCleanup;
+            if (maintenance) {
+                item.first = ++nextId_;  // 0 被 UI 用作“没有等待中的请求”。
+                ++running_;
+            } else if (!queue_.empty()) {
+                item = std::move(queue_.front());
+                queue_.pop_front();
+            } else continue;
         }
         DbDone d;
         d.reqId = item.first;
@@ -45,10 +58,30 @@ void DbWorker::threadMain() {
             revBefore = revision_;
         }
         try {
-            d.out = item.second(*store_, revBefore);
+            if (maintenance) {
+                auto cleaned = Services(*store_, *ids_, *cleanupClock_).cleanupTrash();
+                if (cleaned.ok() && !cleaned->has_value()) {
+                    nextCleanup = Timer::now() + cleanupInterval_;
+                    { std::lock_guard<std::mutex> lk(mx_); --running_; }
+                    cv_.notify_all();
+                    continue;
+                }
+                if (cleaned.ok()) d.out = CmdOutcome(std::move(cleaned->value()));
+                else d.out = CmdOutcome(cleaned.error());
+            } else d.out = item.second(*store_, revBefore);
         } catch (...) {
             d.out = CmdOutcome(Result<DbSnapshot>{
                 Error{ErrKind::Corrupt, "cmd.exception", "内部异常，写入已中止", {}}});
+        }
+        if (maintenance) nextCleanup = Timer::now() + cleanupInterval_;
+        if (d.out.snap.ok()) {
+            if (d.out.undo) {
+                undo_ = std::move(d.out.undo);
+                d.out.undo.reset();
+                undoDeadline_ = ticks_() + 5000;
+            } else if (d.out.invalidateUndo || (undo_ && !undo_->matches(*d.out.snap))) {
+                undo_.reset();
+            }
         }
         {
             std::lock_guard<std::mutex> lk(mx_);
@@ -59,8 +92,9 @@ void DbWorker::threadMain() {
         }
         cv_.notify_all();
         // 通知 UI 取结果; WM_APP 不合并, 空闲时重复消息无害 (drain 一次取空)
-        PostMessageW(notify_, WM_APP_DB, 0, 0);
+        if (notify_) PostMessageW(notify_, WM_APP_DB, 0, 0);
     }
+    undo_.reset();  // 会话结束，撤销记录不跨启动保留。
     CoUninitialize();
 }
 
@@ -75,6 +109,50 @@ uint64_t DbWorker::post(DbCmd fn) {
     dbLog("post id=%llu", (unsigned long long)id);
     cv_.notify_all();
     return id;
+}
+
+uint64_t DbWorker::postToggle(std::string id, bool target, const IClock& clock,
+                              std::optional<int64_t> confirmedRevision) {
+    return post([this, id = std::move(id), target, &clock, confirmedRevision](Store& st, int64_t revision) {
+        // (void)exp; 旧重放忽略了版本；不能用旧影响数授权当前批量修改。
+        if (confirmedRevision && *confirmedRevision != revision)
+            return CmdOutcome(Error{ErrKind::Validation, "task.confirmChanged", "数据已变更，请重新勾选并确认", {}});
+        Services svc(st, *ids_, clock);
+        CompletionUndo record;
+        int impact = 0;
+        auto result = svc.setCompleted(id, target, confirmedRevision.has_value(), impact, &record);
+        if (!result.ok() && result.error().code == kNeedConfirm) {
+            Error error = result.error();
+            error.field = id;
+            return CmdOutcome(std::move(error), target ? "complete" : "reopen");
+        }
+        CmdOutcome out(std::move(result));
+        if (!record.before.empty()) out.undo = std::move(record);
+        return out;
+    });
+}
+
+uint64_t DbWorker::postUndo(const IClock& clock) {
+    auto pressedAt = ticks_();
+    return post([this, &clock, pressedAt](Store& st, int64_t) {
+        if (!undo_ || pressedAt >= undoDeadline_) {
+            undo_.reset();
+            return CmdOutcome(Error{ErrKind::Validation, "undo.empty", "没有可撤销的操作", {}});
+        }
+        Services svc(st, *ids_, clock);
+        auto result = svc.undoToggle(*undo_);
+        if (result.ok() || result.error().code == "undo.changed") undo_.reset();
+        return CmdOutcome(std::move(result));
+    });
+}
+
+uint64_t DbWorker::postRestore(std::string id, const IClock& clock) {
+    return post([this, id = std::move(id), &clock](Store& st, int64_t) {
+        Services svc(st, *ids_, clock);
+        CmdOutcome out(svc.restoreTask(id));
+        out.invalidateUndo = true;
+        return out;
+    });
 }
 
 bool DbWorker::drainOne(DbDone& out) {

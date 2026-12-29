@@ -9,6 +9,7 @@ namespace et {
 // ---- 编码转换 ----
 std::wstring u8to16(const std::string& s);
 std::string u16to8(const std::wstring& s);
+bool copyText(HWND owner,const std::wstring& text);
 
 // ---- 时钟与 ID ----
 struct WinClock : IClock { int64_t nowMs() const override; };
@@ -63,7 +64,7 @@ private:
     NOTIFYICONDATAW nid_{};
 };
 
-// 本地时区: 无时间日期 -> 23:59; 夏令时不存在 -> 错误 (规格 4.1)
+// 本地时区: 无时间日期 -> 00:00; 夏令时不存在 -> 错误。
 bool localDateTimeToUtcMs(const SYSTEMTIME& st, bool hasTime, int64_t& outMs, std::string& errUtf8);
 bool utcMsToLocalSystemTime(int64_t ms, SYSTEMTIME& out);
 

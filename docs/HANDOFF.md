@@ -1,5 +1,9 @@
 # EdgeTasks 开发交接
 
+当前 Release 产物为 `out/win/EdgeTasks.exe`，另提供内容相同的 `out/win/EdgeTasks-0.1.7.exe`。[0.1.7 说明](RELEASE_0_1_7.md)记录拖动重绘与强调色下拉调整。数据库仍为 v2；迁移、回退和保留规则见 [0.1.3 说明](RELEASE_0_1_3.md)。Linux CTest 5/5、Windows x64 Release/Debug 各 8/8。
+
+使用说明、实现原因和离屏预览见 [界面更新](UI_REFRESH.md)；此前的修复见 [M2 稳定性修复](M2_STABILITY.md)。真人输入法、多屏缩放和 Explorer 重启后的托盘恢复仍待人工验收。以下为 M2 历史记录，哈希及 GUI 截图不代表当前产物。
+
 - **当前里程碑与源码版本**: M0+M1 完成并经 GUI 实测；**M2 完成**（worker 线程改造 + 排序/搜索/回收站/撤销/清单管理/移动/快捷键，GUI 冒烟通过）；程序版本 0.1.0，数据库 user_version=1，交换格式 formatVersion=1（尚未实现导入导出，属 M3）。源码位置 `/home/lxy/code/TaskTool/EdgeTasks/`（git 提交见仓库）。
 - **完成范围及未实现功能**:
   - 已完成: 工程骨架与分层（EtCore/EtStorage/GUI，依赖方向 ui→application→domain→storage）、Debug/Release 双配置可复现构建、CTest（域+存储）、稳定 UUID、版本化 SQLite、`--data-dir` 隔离、单实例（互斥体+目录锁+IPC 唤回）、面板/小条/托盘、清单新建/改名/切换/溢出入口、两层任务、右侧勾选、父子半选/自动完成/重开确认、手动序号、优先级/日期/备注、活动 ID 持久化、重启恢复、中文全链路（UTF-16 边界 + UTF-8 持久化 + NFC）。
